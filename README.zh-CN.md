@@ -15,13 +15,13 @@
 ## 核心能力
 
 - **异步高性能数据面（Python `asyncio`，零第三方运行时依赖）**：原生 HTTP/1.1 + HTTPS 反向代理与真实分块 SSE 流式透传。
-- **多厂商协议透明路由与转换**：支持 Priority（优先级）、Weighted（权重）与 **EWMA 延迟感知** 路由，自动完成 **OpenAI `/v1/chat/completions` ↔ Anthropic `/v1/messages`** 请求/响应及实时 SSE 流转换。
-- **生产级容错与熔断**：按上游维护滑动窗口三态熔断器（`CLOSED → OPEN → HALF_OPEN`），支持指数退避 + Full Jitter 重试、多级容灾 Fallback 链路与管理端手动熔断/恢复。
-- **多租户治理与美元预算账本（SQLite WAL）**：加盐 SHA-256 虚拟密钥（`ag_...`，支持 `admin`/`inference`/`readonly` 权限范围）、**Token Bucket RPM + 滑动窗口 TPM** 双限流器，以及原子化日/月美元预算封顶（超额自动返回 `HTTP 402`）。
+- **三厂商统一协议与 `/v1/responses` API**：同时支持 **OpenAI `/v1/chat/completions`、`/v1/responses`、Anthropic `/v1/messages` 与 Google Gemini `generateContent`/`streamGenerateContent`**（非流式与实时 SSE 均自动转换）。
+- **生产级容错、尾延迟对冲与流量镜像**：支持 Priority / Weighted / **EWMA 延迟感知** 路由、**尾延迟请求对冲（Hedging）**、非阻塞**金丝雀流量镜像（Shadowing）**、滑动窗口三态熔断器（`CLOSED → OPEN → HALF_OPEN`）、指数退避重试与多级 Fallback。
+- **多租户治理、热更新与 Webhook 告警**：SQLite WAL 成本账本、加盐 SHA-256 虚拟密钥（`ag_...`）、**Token Bucket RPM + 滑动窗口 TPM** 双限流器、日/月美元预算封顶（`HTTP 402`）、**HMAC-SHA256 签名 Webhook 告警**与**配置零中断热重载（`POST /admin/config/reload`）**。
 - **PII 脱敏与安全护栏流水线**：内置 **Luhn 算法校验的银行卡号**、SSN、邮箱、主流 API Key 及自定义正则策略，支持 `audit` / `redact` / `block` 模式并落库安全审计日志。
-- **确定性响应缓存**：归一化请求 Key 的 LRU + TTL 缓存（可选 SQLite 持久化），返回 `X-Aegis-Cache: HIT|MISS|BYPASS` 标头。
-- **企业级可观测性**：原生 Prometheus `/metrics` 指标（请求计数、延迟分桶直方图、Token/USD 账本、熔断状态、护栏命中）、W3C `traceparent` 链路透传、`/healthz`、`/readyz` 与 Grafana 仪表盘 JSON。
-- **TypeScript SDK 与实时 Web 控制台**：零运行时依赖的严格类型 `@aegis-gate/sdk`（含 Web Streams SSE 解析）与内置深色运维控制平面（`/ui`）。
+- **精确 + 语义相似度响应缓存**：零依赖词袋/字符三元组余弦相似度缓存，近似提示词直接返回 `X-Aegis-Cache: SEMANTIC_HIT` 与相似度分值。
+- **企业级可观测性与 OpenAPI 3.1**：原生 Prometheus `/metrics`、`/openapi.json`、`aegis-gate doctor` 生产体检命令、W3C `traceparent` 链路透传、`/healthz`、`/readyz` 与 Grafana 仪表盘 JSON。
+- **TypeScript SDK 与实时 Web 控制台**：零运行时依赖的严格类型 `@aegis-gate/sdk@1.0.0`（含 Web Streams SSE 解析）与内置深色运维控制平面（`/ui`）。
 
 ## 快速上手
 

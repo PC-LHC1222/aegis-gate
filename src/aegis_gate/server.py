@@ -23,10 +23,13 @@ from aegis_gate.config import ConfigError, load_config
 from aegis_gate.guardrails import GuardrailEngine
 from aegis_gate.metrics import MetricsRegistry
 from aegis_gate.models import GatewayConfig, KeyScope, Tenant, UsageRecord, VirtualKey
+from aegis_gate.openapi import build_openapi_spec
 from aegis_gate.protocol import (
     calculate_cost_usd,
+    chat_to_responses_payload,
     estimate_request_tokens,
     extract_openai_usage,
+    responses_to_chat_request,
     translate_anthropic_sse_event,
     translate_gemini_sse_event,
 )
@@ -81,7 +84,8 @@ async def _write_http_response(
         "Access-Control-Allow-Headers": "Authorization, Content-Type, traceparent",
         "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
         "Access-Control-Expose-Headers": (
-            "X-Aegis-Trace-Id, X-Aegis-Upstream, X-Aegis-Cache, X-Aegis-Guardrails, "
+            "X-Aegis-Trace-Id, X-Aegis-Upstream, X-Aegis-Cache, X-Aegis-Cache-Score, "
+            "X-Aegis-Hedged, X-Aegis-Guardrails, "
             "X-RateLimit-Limit-Requests, X-RateLimit-Remaining-Requests, "
             "X-RateLimit-Limit-Tokens, X-RateLimit-Remaining-Tokens, Retry-After"
         ),
@@ -303,6 +307,11 @@ class AegisGateway:
                     headers=base_headers,
                 )
                 return
+            if req.path == "/openapi.json" and req.method == "GET":
+                await _write_json(
+                    writer, 200, build_openapi_spec(__version__), headers=base_headers
+                )
+                return
 
             # Static Admin Console UI
             if req.path == "/ui" or req.path.startswith("/ui/"):
@@ -318,7 +327,10 @@ class AegisGateway:
             if req.path == "/v1/models" and req.method == "GET":
                 await self._handle_list_models(req, writer, base_headers)
                 return
-            if req.path in ("/v1/chat/completions", "/v1/embeddings") and req.method == "POST":
+            if (
+                req.path in ("/v1/chat/completions", "/v1/responses", "/v1/embeddings")
+                and req.method == "POST"
+            ):
                 await self._handle_inference(req, writer, trace_id, traceparent, base_headers)
                 return
 
@@ -604,13 +616,18 @@ class AegisGateway:
             return
 
         sanitized_payload = gr_outcome.payload
+        is_responses_api = req.path == "/v1/responses"
+        upstream_endpoint = "/v1/chat/completions" if is_responses_api else req.path
+        dispatch_payload = (
+            responses_to_chat_request(sanitized_payload) if is_responses_api else sanitized_payload
+        )
 
         # 6. Streaming SSE vs Non-Streaming Cached/JSON Dispatch
         if bool(sanitized_payload.get("stream", False)) and req.path == "/v1/chat/completions":
             resp_headers["X-Aegis-Cache"] = "BYPASS"
             await self._handle_streaming_chat(
-                req.path,
-                sanitized_payload,
+                upstream_endpoint,
+                dispatch_payload,
                 writer,
                 tenant,
                 vkey,
@@ -624,11 +641,15 @@ class AegisGateway:
         cache_key: str | None = None
         if self.cache.is_cacheable(sanitized_payload):
             cache_key = compute_cache_key(req.path, sanitized_payload)
-            cached_body = self.cache.get(cache_key)
-            if cached_body is not None:
-                self.metrics.record_cache(hit=True)
+            cache_status, cache_score, cached_body = self.cache.lookup(
+                cache_key, endpoint=req.path, payload=sanitized_payload
+            )
+            if cached_body is not None and cache_status != "MISS":
+                self.metrics.record_cache(hit=True, semantic=(cache_status == "SEMANTIC_HIT"))
                 latency_ms = (time.perf_counter() - t_start) * 1000.0
-                resp_headers["X-Aegis-Cache"] = "HIT"
+                resp_headers["X-Aegis-Cache"] = cache_status
+                if cache_status == "SEMANTIC_HIT":
+                    resp_headers["X-Aegis-Cache-Score"] = f"{cache_score:.4f}"
                 resp_headers["X-Aegis-Upstream"] = "cache"
                 self.metrics.record_request(
                     tenant=tenant.name,
@@ -665,7 +686,9 @@ class AegisGateway:
 
         # 7. Dispatch to Upstream Router
         try:
-            result = await self.router.dispatch_json(req.path, sanitized_payload, traceparent)
+            result = await self.router.dispatch_json(
+                upstream_endpoint, dispatch_payload, traceparent
+            )
         except NoHealthyUpstreamError as exc:
             self.metrics.record_request(
                 tenant=tenant.name,
@@ -698,14 +721,22 @@ class AegisGateway:
             return
 
         resp_headers["X-Aegis-Upstream"] = result.upstream.name
+        if result.hedged:
+            resp_headers["X-Aegis-Hedged"] = "true"
         if result.status_code == 200:
             self.router.maybe_mirror_shadow(
-                req.path, sanitized_payload, result.upstream.name, traceparent
+                upstream_endpoint, dispatch_payload, result.upstream.name, traceparent
             )
         prompt_toks, comp_toks, total_toks = extract_openai_usage(result.body)
         if result.status_code == 200 and total_toks == 0:
             prompt_toks = est_tokens
             total_toks = est_tokens
+
+        response_body = (
+            chat_to_responses_payload(result.body, requested_model=model)
+            if (is_responses_api and result.status_code == 200)
+            else result.body
+        )
 
         cost_usd = (
             calculate_cost_usd(model, prompt_toks, comp_toks, self.config.pricing)
@@ -716,7 +747,7 @@ class AegisGateway:
             tenant.id, actual_tokens=total_toks, already_reserved=est_tokens
         )
         if result.status_code == 200 and cache_key is not None:
-            self.cache.put(cache_key, result.body)
+            self.cache.put(cache_key, response_body, endpoint=req.path, payload=sanitized_payload)
 
         self.metrics.record_request(
             tenant=tenant.name,
@@ -747,7 +778,7 @@ class AegisGateway:
                 streamed=False,
             )
         )
-        await _write_json(writer, result.status_code, result.body, headers=resp_headers)
+        await _write_json(writer, result.status_code, response_body, headers=resp_headers)
 
     async def _handle_streaming_chat(
         self,

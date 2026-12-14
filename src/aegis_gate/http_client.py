@@ -138,7 +138,7 @@ async def open_http_stream(
         "Host": f"{host}:{port}" if parsed.port else host,
         "Connection": "close",
         "Accept-Encoding": "identity",
-        "User-Agent": "aegis-gate/0.5.0",
+        "User-Agent": "aegis-gate/1.0.0",
     }
     if body:
         req_headers["Content-Length"] = str(len(body))

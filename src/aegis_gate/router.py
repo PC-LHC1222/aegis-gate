@@ -56,6 +56,7 @@ class DispatchResult:
     body: dict[str, Any]
     latency_ms: float
     attempts: int
+    hedged: bool = False
 
 
 @dataclass(frozen=True)
@@ -320,17 +321,142 @@ class UpstreamRouter:
         capped = min(self._cfg.retry_max_delay_seconds, base)
         return self._rng.uniform(0.0, capped)
 
+    async def _single_upstream_attempt(
+        self,
+        upstream: UpstreamConfig,
+        endpoint: str,
+        payload: dict[str, Any],
+        traceparent: str,
+    ) -> DispatchResult:
+        """Execute one non-streaming request against a single upstream."""
+        breaker = self._breakers[upstream.name]
+        model = str(payload.get("model", ""))
+        url, headers, body_bytes, translation = self._build_upstream_request(
+            upstream, endpoint, payload, traceparent
+        )
+        t0 = time.perf_counter()
+        stream = await open_http_stream(
+            "POST",
+            url,
+            headers=headers,
+            body=body_bytes,
+            timeout=upstream.timeout_seconds,
+        )
+        raw_body = await stream.read_all()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        if stream.status_code in RETRYABLE_STATUS_CODES:
+            self._record_breaker_failure(breaker, latency_ms)
+            raise AllUpstreamsFailedError(
+                f"{upstream.name} returned HTTP {stream.status_code}",
+                last_status=stream.status_code,
+            )
+        if stream.status_code >= 400:
+            try:
+                err_json = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                err_json = {"error": {"message": raw_body.decode("utf-8", "replace")}}
+            return DispatchResult(
+                upstream=upstream,
+                status_code=stream.status_code,
+                body=err_json,
+                latency_ms=latency_ms,
+                attempts=1,
+            )
+        breaker.record_success(latency_ms)
+        parsed: dict[str, Any] = json.loads(raw_body.decode("utf-8"))
+        if translation == "anthropic":
+            parsed = anthropic_to_openai_response(parsed, requested_model=model)
+        elif translation == "gemini":
+            parsed = gemini_to_openai_response(parsed, requested_model=model)
+        return DispatchResult(
+            upstream=upstream,
+            status_code=stream.status_code,
+            body=parsed,
+            latency_ms=latency_ms,
+            attempts=1,
+        )
+
+    async def _dispatch_hedged(
+        self,
+        candidates: list[UpstreamConfig],
+        endpoint: str,
+        payload: dict[str, Any],
+        traceparent: str,
+    ) -> DispatchResult | None:
+        """Race a backup healthy upstream if the primary exceeds `hedge_delay_ms`."""
+        healthy = [u for u in candidates if self._breakers[u.name].allow_request()]
+        if len(healthy) < 2:
+            return None
+
+        primary = healthy[0]
+        backups = healthy[1 : 1 + self._cfg.hedging.max_hedges]
+        delay_sec = max(0.001, self._cfg.hedging.hedge_delay_ms / 1000.0)
+
+        primary_task = asyncio.create_task(
+            self._single_upstream_attempt(primary, endpoint, payload, traceparent)
+        )
+        done, _ = await asyncio.wait({primary_task}, timeout=delay_sec)
+        if primary_task in done:
+            try:
+                return primary_task.result()
+            except Exception:
+                return None
+
+        # Primary exceeded hedge_delay_ms -> launch backup race!
+        tasks: dict[asyncio.Task[DispatchResult], bool] = {primary_task: False}
+        for backup in backups:
+            tasks[
+                asyncio.create_task(
+                    self._single_upstream_attempt(backup, endpoint, payload, traceparent)
+                )
+            ] = True
+
+        pending: set[asyncio.Task[DispatchResult]] = set(tasks.keys())
+        winner: DispatchResult | None = None
+        while pending:
+            finished, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in finished:
+                try:
+                    res = t.result()
+                except Exception:
+                    continue
+                is_hedge = tasks[t]
+                if is_hedge:
+                    self._metrics.record_hedged_win(res.upstream.name)
+                winner = DispatchResult(
+                    upstream=res.upstream,
+                    status_code=res.status_code,
+                    body=res.body,
+                    latency_ms=res.latency_ms,
+                    attempts=len(tasks),
+                    hedged=is_hedge,
+                )
+                break
+            if winner is not None:
+                break
+
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        return winner
+
     async def dispatch_json(
         self,
         endpoint: str,
         payload: dict[str, Any],
         traceparent: str,
     ) -> DispatchResult:
-        """Dispatch a non-streaming request with circuit breaking, retries, and fallback."""
+        """Dispatch a non-streaming request with hedging, circuit breaking, retries, and fallback."""
         model = str(payload.get("model", ""))
         candidates = self.select_candidates(model)
         if not candidates:
             raise NoHealthyUpstreamError(f"No configured upstream supports model '{model}'")
+
+        if self._cfg.hedging.enabled and len(candidates) >= 2:
+            hedged_res = await self._dispatch_hedged(candidates, endpoint, payload, traceparent)
+            if hedged_res is not None:
+                return hedged_res
 
         last_error = "All upstreams rejected or failed"
         last_status = 503

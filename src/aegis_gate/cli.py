@@ -37,6 +37,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_val = sub.add_parser("validate", help="Validate an aegis.toml configuration file")
     p_val.add_argument("config", help="Path to aegis.toml")
 
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Run production readiness diagnostics on config and DB")
+    p_doc.add_argument("-c", "--config", required=True, help="Path to aegis.toml")
+    p_doc.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
     # init
     p_init = sub.add_parser("init", help="Generate a starter aegis.toml configuration")
     p_init.add_argument("-o", "--output", default="aegis.toml", help="Output path")
@@ -89,6 +94,63 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"guardrails={'on' if cfg.guardrails.enabled else 'off'})"
             )
             return 0
+
+        if args.command == "doctor":
+            cfg = load_config(args.config)
+            checks: list[dict[str, object]] = []
+            # 1. Upstreams configured
+            checks.append(
+                {
+                    "name": "upstreams",
+                    "ok": len(cfg.upstreams) > 0,
+                    "detail": f"{len(cfg.upstreams)} upstream(s) configured",
+                }
+            )
+            # 2. Admin token strength
+            weak_tokens = {"", "change-me-admin-token", "changeme", "admin"}
+            strong_token = cfg.admin_token not in weak_tokens and len(cfg.admin_token) >= 12
+            checks.append(
+                {
+                    "name": "admin_token",
+                    "ok": strong_token,
+                    "detail": "configured" if strong_token else "missing or weak placeholder token",
+                }
+            )
+            # 3. SQLite WAL database health
+            db_ok = True
+            db_detail = cfg.db_path
+            try:
+                store = GovernanceStore(cfg.db_path)
+                tenants_n = len(store.list_tenants())
+                store.close()
+                db_detail = f"{cfg.db_path} ({tenants_n} tenant(s))"
+            except Exception as exc:
+                db_ok = False
+                db_detail = str(exc)
+            checks.append({"name": "sqlite_wal", "ok": db_ok, "detail": db_detail})
+            # 4. Semantic cache / hedging / guardrails summary
+            checks.append(
+                {
+                    "name": "resilience",
+                    "ok": True,
+                    "detail": (
+                        f"strategy={cfg.routing_strategy.value}, "
+                        f"hedging={'on' if cfg.hedging.enabled else 'off'}, "
+                        f"semantic_cache={'on' if cfg.cache.semantic_enabled else 'off'}, "
+                        f"guardrails={'on' if cfg.guardrails.enabled else 'off'}"
+                    ),
+                }
+            )
+            all_ok = all(bool(c["ok"]) for c in checks)
+            if args.as_json:
+                print(
+                    json.dumps({"ok": all_ok, "version": __version__, "checks": checks}, indent=2)
+                )
+            else:
+                for c in checks:
+                    mark = "OK" if c["ok"] else "WARN"
+                    print(f"[{mark}] {c['name']}: {c['detail']}")
+            return 0 if all_ok else 1
 
         if args.command == "keygen":
             store = GovernanceStore(args.db)

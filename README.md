@@ -21,13 +21,14 @@ flowchart LR
     Auth --> RL["Dual Rate Limiter (RPM Bucket + TPM Window)"]
     RL --> Budget["SQLite WAL Cost Ledger & Budget Guard"]
     Budget --> Guard["PII & Safety Guardrails (Luhn CC / SSN / API Keys / Regex)"]
-    Guard --> Cache["Normalized LRU + TTL Response Cache"]
-    Cache -- "HIT" --> Client
-    Cache -- "MISS / Stream" --> Router["Multi-Provider Router (Priority / Weighted / EWMA Latency)"]
+    Guard --> Cache["Exact + Semantic Cosine Cache (LRU + TTL)"]
+    Cache -- "HIT / SEMANTIC_HIT" --> Client
+    Cache -- "MISS / Stream" --> Router["Multi-Provider Router (Priority / Weighted / EWMA + Hedging)"]
     Router --> CB1["Circuit Breaker (CLOSED / OPEN / HALF_OPEN)"]
     CB1 --> OpenAI["OpenAI / vLLM / Compatible Upstreams"]
-    CB1 -- "Fallback + Wire Translation" --> Anthropic["Anthropic Messages API (JSON + SSE)"]
-    Router --> Metrics["Prometheus (/metrics) & Grafana"]
+    CB1 -- "Fallback + Wire Translation" --> Anthropic["Anthropic Messages & Google Gemini (JSON + SSE)"]
+    Router -- "Async Canary Mirror" --> Shadow["Shadow / Canary Upstream"]
+    Router --> Metrics["Prometheus (/metrics), Webhooks & OpenAPI 3.1"]
     AdminAPI --> Budget
     AdminAPI --> CB1
 ```
@@ -37,13 +38,13 @@ flowchart LR
 | Layer | Implementation |
 | ----- | -------------- |
 | **Async Data Plane** | Native Python `asyncio` HTTP/1.1 + HTTPS reverse proxy with chunked **SSE streaming** and zero third-party runtime dependencies |
-| **Protocol Translation** | Automatic **OpenAI `/v1/chat/completions` ↔ Anthropic `/v1/messages`** conversion for both non-streaming JSON and live SSE token streams |
-| **Resilience & Failover** | Priority, weighted, and **EWMA latency-aware** routing; per-upstream sliding-window 3-state **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`); exponential backoff + full-jitter retries; ordered fallback chains |
-| **Multi-Tenant Governance** | SQLite WAL persistence; salted SHA-256 scoped virtual API keys (`ag_...`, `admin`/`inference`/`readonly`); per-tenant **Token Bucket RPM** + **Sliding Window TPM** rate limiters; atomic daily & monthly **USD budget caps** (`HTTP 402`) |
-| **PII & Safety Guardrails** | Pre-flight inspection across chat messages, system prompts, and embedding inputs: **Luhn-verified** credit card detection, SSNs, emails, provider API keys, and custom regex rules (`audit` / `redact` / `block`) with persistent audit trail |
-| **Response Cache** | Deterministic request-key LRU + TTL cache with optional SQLite persistence (`X-Aegis-Cache: HIT\|MISS\|BYPASS`) |
-| **Observability** | Native Prometheus `/metrics` (request counters, latency histograms, token/USD counters, circuit-breaker states, guardrail matches), W3C `traceparent` propagation, `/healthz`, `/readyz`, and Grafana dashboard JSON |
-| **TypeScript SDK & Console** | Zero-dependency strict TypeScript client (`@aegis-gate/sdk`) with Web Streams SSE parser + dark-theme operational Control Plane served at `/ui` |
+| **Multi-Provider Protocols** | Unified **`/v1/chat/completions`** and **`/v1/responses`** across **OpenAI, Anthropic, and Google Gemini** (both non-streaming JSON and live SSE token streams) |
+| **Resilience, Hedging & Shadowing** | Priority, weighted, and **EWMA latency-aware** routing; **tail-latency request hedging** (`X-Aegis-Hedged`); non-blocking **canary traffic shadowing**; sliding-window 3-state **Circuit Breaker** (`CLOSED → OPEN → HALF_OPEN`); exponential backoff + full-jitter retries |
+| **Multi-Tenant Governance & Alerts** | SQLite WAL persistence; salted SHA-256 scoped virtual API keys (`ag_...`); **Token Bucket RPM** + **Sliding Window TPM** limiters; daily/monthly **USD budget caps** (`HTTP 402`); **HMAC-SHA256 webhook alerts** with cooldown deduplication; runtime **config hot-reload** (`POST /admin/config/reload`) |
+| **PII & Safety Guardrails** | Pre-flight inspection across chat messages, system prompts, and responses/embedding inputs: **Luhn-verified** credit card detection, SSNs, emails, provider API keys, and custom regex rules (`audit` / `redact` / `block`) with persistent audit trail |
+| **Exact + Semantic Cache** | Deterministic LRU + TTL cache + zero-dependency word/trigram **cosine similarity semantic cache** (`X-Aegis-Cache: HIT\|SEMANTIC_HIT\|MISS\|BYPASS`, `X-Aegis-Cache-Score`) |
+| **Observability & OpenAPI 3.1** | Native Prometheus `/metrics` (counters, latency histograms, hedged wins, shadow traffic, circuit-breaker states), W3C `traceparent`, `/openapi.json`, `/healthz`, `/readyz`, `aegis-gate doctor`, and Grafana dashboard JSON |
+| **TypeScript SDK & Console** | Zero-dependency strict TypeScript client (`@aegis-gate/sdk@1.0.0`) with Web Streams SSE parser + dark-theme operational Control Plane served at `/ui` |
 
 ---
 

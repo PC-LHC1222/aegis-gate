@@ -353,3 +353,81 @@ def translate_gemini_sse_event(
     if finished:
         encoded += b"data: [DONE]\n\n"
     return encoded, usage_update, finished
+
+
+def responses_to_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an OpenAI `/v1/responses` request into `/v1/chat/completions` shape."""
+    messages: list[dict[str, Any]] = []
+    if isinstance(payload.get("instructions"), str) and payload["instructions"].strip():
+        messages.append({"role": "system", "content": payload["instructions"]})
+
+    inp = payload.get("input", "")
+    if isinstance(inp, str):
+        messages.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                messages.append({"role": "user", "content": item})
+            elif isinstance(item, dict):
+                role = str(item.get("role", "user"))
+                content = item.get("content", "")
+                if isinstance(content, list):
+                    texts = [
+                        str(p.get("text", ""))
+                        for p in content
+                        if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    ]
+                    messages.append({"role": role, "content": "\n".join(texts)})
+                else:
+                    messages.append({"role": role, "content": str(content)})
+
+    chat_req: dict[str, Any] = {
+        "model": payload.get("model", ""),
+        "messages": messages or [{"role": "user", "content": ""}],
+    }
+    if "temperature" in payload:
+        chat_req["temperature"] = payload["temperature"]
+    if "top_p" in payload:
+        chat_req["top_p"] = payload["top_p"]
+    if "max_output_tokens" in payload:
+        chat_req["max_tokens"] = payload["max_output_tokens"]
+    if payload.get("stream"):
+        chat_req["stream"] = True
+    return chat_req
+
+
+def chat_to_responses_payload(chat_body: dict[str, Any], requested_model: str) -> dict[str, Any]:
+    """Convert an OpenAI `chat.completion` JSON response into an OpenAI `response` object."""
+    text = ""
+    choices = chat_body.get("choices", [])
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            msg = first.get("message", {})
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                text = msg["content"]
+
+    prompt_toks, comp_toks, total_toks = extract_openai_usage(chat_body)
+    resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+    return {
+        "id": resp_id,
+        "object": "response",
+        "created_at": int(time.time()),
+        "status": "completed",
+        "model": requested_model,
+        "output_text": text,
+        "output": [
+            {
+                "id": f"msg_{uuid.uuid4().hex[:12]}",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}],
+            }
+        ],
+        "usage": {
+            "input_tokens": prompt_toks,
+            "output_tokens": comp_toks,
+            "total_tokens": total_toks,
+        },
+    }

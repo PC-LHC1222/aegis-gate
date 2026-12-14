@@ -15,6 +15,7 @@ from aegis_gate.models import (
     GuardrailAction,
     GuardrailConfig,
     GuardrailRuleConfig,
+    HedgingConfig,
     ModelPricing,
     ProviderType,
     RoutingStrategy,
@@ -111,6 +112,7 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
     gr_raw = data.get("guardrails", {})
     shadow_raw = data.get("shadow", {})
     alerts_raw = data.get("alerts", {})
+    hedging_raw = data.get("hedging", {})
     pricing_raw = data.get("pricing", {})
 
     strategy_str = str(routing.get("strategy", "priority")).lower()
@@ -135,11 +137,16 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
         half_open_max_calls=int(cb.get("half_open_max_calls", 2)),
     )
 
+    sem_threshold = float(cache_raw.get("semantic_threshold", 0.85))
+    if not (0.0 < sem_threshold <= 1.0):
+        raise ConfigError("cache.semantic_threshold must be in (0.0, 1.0]")
     cache_cfg = CacheConfig(
         enabled=bool(cache_raw.get("enabled", True)),
         ttl_seconds=float(cache_raw.get("ttl_seconds", 300.0)),
         max_entries=int(cache_raw.get("max_entries", 2048)),
         persist_sqlite=bool(cache_raw.get("persist_sqlite", False)),
+        semantic_enabled=bool(cache_raw.get("semantic_enabled", False)),
+        semantic_threshold=sem_threshold,
     )
 
     default_action_str = str(gr_raw.get("default_action", "redact")).lower()
@@ -210,6 +217,12 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
         timeout_seconds=float(alerts_raw.get("timeout_seconds", 5.0)),
     )
 
+    hedging_cfg = HedgingConfig(
+        enabled=bool(hedging_raw.get("enabled", False)),
+        hedge_delay_ms=float(hedging_raw.get("hedge_delay_ms", 150.0)),
+        max_hedges=max(1, int(hedging_raw.get("max_hedges", 1))),
+    )
+
     admin_token = interpolate_env(
         str(server.get("admin_token", os.environ.get("AEGIS_ADMIN_TOKEN", "")))
     )
@@ -231,6 +244,7 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
         guardrails=gr_cfg,
         shadow=shadow_cfg,
         alerts=alerts_cfg,
+        hedging=hedging_cfg,
         pricing=pricing,
     )
 

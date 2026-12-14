@@ -1,6 +1,6 @@
 {
   "name": "@aegis-gate/sdk",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "description": "Zero-dependency TypeScript/ESM client SDK for the aegis-gate enterprise AI/LLM gateway and Admin Control Plane.",
   "license": "MIT",
   "type": "module",

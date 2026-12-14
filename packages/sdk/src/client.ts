@@ -29,6 +29,8 @@ import type {
   ReadinessResponse,
   ReloadConfigResponse,
   RequestOptions,
+  ResponsesRequest,
+  ResponsesResponse,
   RevokeKeyResponse,
   Tenant,
   TenantWithSpend,
@@ -48,7 +50,7 @@ function parseIntHeader(headers: Headers, name: string): number | undefined {
 
 function parseCacheHeader(headers: Headers): CacheStatus | undefined {
   const raw = headers.get("x-aegis-cache")?.toUpperCase();
-  if (raw === "HIT" || raw === "MISS" || raw === "BYPASS") {
+  if (raw === "HIT" || raw === "SEMANTIC_HIT" || raw === "MISS" || raw === "BYPASS") {
     return raw;
   }
   return undefined;
@@ -71,11 +73,16 @@ function extractResponseMeta(response: Response): AegisResponseMeta {
     remainingTokens: parseIntHeader(headers, "x-ratelimit-remaining-tokens"),
   };
 
+  const scoreRaw = headers.get("x-aegis-cache-score");
+  const parsedScore = scoreRaw !== null ? Number.parseFloat(scoreRaw) : Number.NaN;
+
   return {
     status,
     traceId: headers.get("x-aegis-trace-id") ?? undefined,
     upstream: headers.get("x-aegis-upstream") ?? undefined,
     cache: parseCacheHeader(headers),
+    cacheScore: Number.isFinite(parsedScore) ? parsedScore : undefined,
+    hedged: headers.get("x-aegis-hedged")?.toLowerCase() === "true",
     guardrails,
     rateLimit,
     headers,
@@ -480,8 +487,26 @@ export class AegisClient {
     return this.requestJson<EmbeddingResponse>("POST", "/v1/embeddings", req, opts, false);
   }
 
+  async responses(
+    req: ResponsesRequest,
+    opts?: RequestOptions,
+  ): Promise<AegisResponse<ResponsesResponse>> {
+    return this.requestJson<ResponsesResponse>("POST", "/v1/responses", req, opts, false);
+  }
+
   async listModels(opts?: RequestOptions): Promise<AegisResponse<ModelsListResponse>> {
     return this.requestJson<ModelsListResponse>("GET", "/v1/models", undefined, opts, false);
+  }
+
+  async openApiSpec(opts?: RequestOptions): Promise<Record<string, unknown>> {
+    const res = await this.requestJson<Record<string, unknown>>(
+      "GET",
+      "/openapi.json",
+      undefined,
+      opts,
+      false,
+    );
+    return res.data;
   }
 
   /* ------------------------------------------------------------------------ */

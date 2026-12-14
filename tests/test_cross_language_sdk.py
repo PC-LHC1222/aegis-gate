@@ -80,7 +80,16 @@ for await (const chunk of client.streamChatCompletions({{
 if (streamed !== "Streamed OK!") throw new Error("Unexpected stream: " + streamed);
 
 const overview = await admin.admin.overview();
-console.log(JSON.stringify({{ ui: uiResp.status, upstream: meta.upstream, streamed, total: overview.metrics.total_requests }}));
+const respApi = await client.responses({{
+  model: "gpt-4o",
+  input: "Responses API from TS SDK",
+}});
+if (respApi.data.object !== "response" || !respApi.data.output_text.includes("Responses API from TS SDK")) {{
+  throw new Error("Responses API mismatch");
+}}
+const openapi = await client.openApiSpec();
+if (openapi.openapi !== "3.1.0") throw new Error("OpenAPI version mismatch");
+console.log(JSON.stringify({{ ui: uiResp.status, upstream: meta.upstream, streamed, total: overview.metrics.total_requests, openapi: openapi.openapi }}));
 """
         try:
             proc = await asyncio.create_subprocess_exec(

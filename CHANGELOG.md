@@ -2,6 +2,17 @@
 
 All notable changes to **aegis-gate** are documented in this file.
 
+## [1.0.0] - 2026-12-14
+
+### Added
+
+- **OpenAI `/v1/responses` API**: unified modern Responses API endpoint (`POST /v1/responses`) routing transparently across OpenAI, Anthropic, and Gemini upstreams with full governance, guardrails, semantic caching, and cost accounting.
+- **Tail-Latency Request Hedging (`[hedging]`)**: races a healthy backup upstream when the primary exceeds `hedge_delay_ms`, cancelling the slower coroutine cleanly, setting `X-Aegis-Hedged: true`, and recording `aegis_hedged_wins_total` Prometheus metrics.
+- **Semantic Similarity Prompt Cache (`cache.semantic_enabled`)**: zero-dependency pure-Python word + character-trigram cosine similarity cache returning `X-Aegis-Cache: SEMANTIC_HIT` and `X-Aegis-Cache-Score` for near-duplicate prompts.
+- **OpenAPI 3.1.0 Specification (`GET /openapi.json`)**: auto-generated machine-readable OpenAPI 3.1 schema covering Inference, Telemetry, and Admin Control Plane endpoints.
+- **Production Readiness Diagnostics (`aegis-gate doctor`)**: validates config, admin token strength, SQLite WAL health, and resilience settings with `--json` support.
+- **TypeScript SDK `@aegis-gate/sdk@1.0.0`**: added `client.responses()`, `client.openApiSpec()`, `meta.hedged`, `meta.cacheScore`, and `SEMANTIC_HIT` cache status; verified end-to-end against live Python v1.0.0 gateway.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

@@ -7,7 +7,7 @@ export type ProviderType = "openai" | "anthropic" | "gemini";
 export type CircuitState = "closed" | "open" | "half_open";
 export type GuardrailAction = "audit" | "redact" | "block";
 export type KeyScope = "inference" | "admin" | "readonly";
-export type CacheStatus = "HIT" | "MISS" | "BYPASS";
+export type CacheStatus = "HIT" | "SEMANTIC_HIT" | "MISS" | "BYPASS";
 
 export interface AegisClientOptions {
   /** Base URL of the aegis-gate server (e.g. "http://127.0.0.1:8080"). */
@@ -47,6 +47,8 @@ export interface AegisResponseMeta {
   traceId?: string;
   upstream?: string;
   cache?: CacheStatus;
+  cacheScore?: number;
+  hedged?: boolean;
   guardrails: string[];
   rateLimit: RateLimitMetadata;
   headers: Headers;
@@ -194,6 +196,39 @@ export interface ModelsListResponse {
   data: ModelInfo[];
 }
 
+export interface ResponsesRequest {
+  model: string;
+  input: string | Array<string | { role: string; content: string | ChatContentPart[] }>;
+  instructions?: string;
+  temperature?: number;
+  top_p?: number;
+  max_output_tokens?: number;
+  [key: string]: unknown;
+}
+
+export interface ResponsesOutputMessage {
+  id: string;
+  type: "message";
+  status: "completed" | string;
+  role: "assistant" | string;
+  content: Array<{ type: "output_text"; text: string }>;
+}
+
+export interface ResponsesResponse {
+  id: string;
+  object: "response";
+  created_at: number;
+  status: "completed" | string;
+  model: string;
+  output_text: string;
+  output: ResponsesOutputMessage[];
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Probes & Telemetry                                                         */
 /* -------------------------------------------------------------------------- */
@@ -218,16 +253,20 @@ export interface MetricsSnapshot {
   total_cost_usd: number;
   avg_latency_ms: number;
   cache_hits: number;
+  semantic_cache_hits?: number;
   cache_misses: number;
   guardrail_matches: number;
   shadow_requests?: number;
+  hedged_wins?: number;
 }
 
 export interface CacheStats {
   enabled: boolean;
+  semantic_enabled?: boolean;
   size: number;
   max_entries: number;
   hits: number;
+  semantic_hits?: number;
   misses: number;
   hit_rate: number;
 }

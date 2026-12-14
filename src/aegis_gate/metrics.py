@@ -42,9 +42,10 @@ class MetricsRegistry:
         self._tokens_total: dict[tuple[str, str, str], int] = {}
         self._cost_usd_total: dict[tuple[str, str], float] = {}
         self._guardrail_hits: dict[tuple[str, str], int] = {}
-        self._cache_events: dict[str, int] = {"hit": 0, "miss": 0}
+        self._cache_events: dict[str, int] = {"hit": 0, "semantic_hit": 0, "miss": 0}
         self._retries_total: dict[str, int] = {}
         self._shadow_requests: dict[tuple[str, str], int] = {}
+        self._hedged_wins: dict[str, int] = {}
         self._active_requests: int = 0
         self._latency_buckets: dict[str, list[int]] = {}
         self._latency_sum_ms: dict[str, float] = {}
@@ -94,10 +95,14 @@ class MetricsRegistry:
             self._latency_sum_ms[upstream] = self._latency_sum_ms.get(upstream, 0.0) + latency_ms
             self._latency_count[upstream] = self._latency_count.get(upstream, 0) + 1
 
-    def record_cache(self, hit: bool) -> None:
+    def record_cache(self, hit: bool, *, semantic: bool = False) -> None:
         with self._lock:
-            key = "hit" if hit else "miss"
+            key = ("semantic_hit" if semantic else "hit") if hit else "miss"
             self._cache_events[key] = self._cache_events.get(key, 0) + 1
+
+    def record_hedged_win(self, upstream: str) -> None:
+        with self._lock:
+            self._hedged_wins[upstream] = self._hedged_wins.get(upstream, 0) + 1
 
     def record_retry(self, upstream: str) -> None:
         with self._lock:
@@ -162,12 +167,25 @@ class MetricsRegistry:
 
             lines.extend(
                 [
-                    "# HELP aegis_cache_events_total Cache lookups partitioned by hit/miss.",
+                    "# HELP aegis_cache_events_total Cache lookups partitioned by hit/semantic_hit/miss.",
                     "# TYPE aegis_cache_events_total counter",
                     f'aegis_cache_events_total{{result="hit"}} {self._cache_events.get("hit", 0)}',
+                    f'aegis_cache_events_total{{result="semantic_hit"}} {self._cache_events.get("semantic_hit", 0)}',
                     f'aegis_cache_events_total{{result="miss"}} {self._cache_events.get("miss", 0)}',
                 ]
             )
+
+            if self._hedged_wins:
+                lines.extend(
+                    [
+                        "# HELP aegis_hedged_wins_total Requests won by a hedged backup upstream.",
+                        "# TYPE aegis_hedged_wins_total counter",
+                    ]
+                )
+                for upstream, count in sorted(self._hedged_wins.items()):
+                    lines.append(
+                        f'aegis_hedged_wins_total{{upstream="{_escape_label(upstream)}"}} {count}'
+                    )
 
             if self._retries_total:
                 lines.extend(
@@ -268,7 +286,9 @@ class MetricsRegistry:
                 "total_cost_usd": round(total_cost, 6),
                 "avg_latency_ms": round(avg_latency, 2),
                 "cache_hits": self._cache_events.get("hit", 0),
+                "semantic_cache_hits": self._cache_events.get("semantic_hit", 0),
                 "cache_misses": self._cache_events.get("miss", 0),
                 "guardrail_matches": sum(self._guardrail_hits.values()),
                 "shadow_requests": sum(self._shadow_requests.values()),
+                "hedged_wins": sum(self._hedged_wins.values()),
             }

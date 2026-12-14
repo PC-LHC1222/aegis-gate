@@ -94,12 +94,23 @@ class CircuitBreakerConfig:
 
 @dataclass(frozen=True)
 class CacheConfig:
-    """Response caching parameters."""
+    """Response caching parameters (exact + optional cosine semantic similarity)."""
 
     enabled: bool = True
     ttl_seconds: float = 300.0
     max_entries: int = 2048
     persist_sqlite: bool = False
+    semantic_enabled: bool = False
+    semantic_threshold: float = 0.85
+
+
+@dataclass(frozen=True)
+class HedgingConfig:
+    """Tail-latency hedged request configuration (race backup upstream after delay)."""
+
+    enabled: bool = False
+    hedge_delay_ms: float = 150.0
+    max_hedges: int = 1
 
 
 @dataclass(frozen=True)
@@ -169,6 +180,7 @@ class GatewayConfig:
     guardrails: GuardrailConfig = field(default_factory=GuardrailConfig)
     shadow: ShadowConfig = field(default_factory=ShadowConfig)
     alerts: WebhookAlertConfig = field(default_factory=WebhookAlertConfig)
+    hedging: HedgingConfig = field(default_factory=HedgingConfig)
     pricing: dict[str, ModelPricing] = field(default_factory=dict)
 
 

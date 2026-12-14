@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.1.x   | Yes       |
+| 0.5.x   | Yes       |
+| 0.1.x   | Security fixes only |
 
 ## Security Architecture Notes
 

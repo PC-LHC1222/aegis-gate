@@ -44,6 +44,7 @@ class MetricsRegistry:
         self._guardrail_hits: dict[tuple[str, str], int] = {}
         self._cache_events: dict[str, int] = {"hit": 0, "miss": 0}
         self._retries_total: dict[str, int] = {}
+        self._shadow_requests: dict[tuple[str, str], int] = {}
         self._active_requests: int = 0
         self._latency_buckets: dict[str, list[int]] = {}
         self._latency_sum_ms: dict[str, float] = {}
@@ -106,6 +107,11 @@ class MetricsRegistry:
         with self._lock:
             key = (rule, action)
             self._guardrail_hits[key] = self._guardrail_hits.get(key, 0) + count
+
+    def record_shadow(self, upstream: str, status: str) -> None:
+        with self._lock:
+            key = (upstream, status)
+            self._shadow_requests[key] = self._shadow_requests.get(key, 0) + 1
 
     def render_prometheus(self, circuit_states: dict[str, str] | None = None) -> str:
         """Render all metrics in Prometheus text exposition format (0.0.4)."""
@@ -186,6 +192,17 @@ class MetricsRegistry:
                     lbl = _fmt_labels({"rule": rule, "action": action})
                     lines.append(f"aegis_guardrail_matches_total{lbl} {count}")
 
+            if self._shadow_requests:
+                lines.extend(
+                    [
+                        "# HELP aegis_shadow_requests_total Mirrored canary/shadow traffic requests.",
+                        "# TYPE aegis_shadow_requests_total counter",
+                    ]
+                )
+                for (upstream, st), count in sorted(self._shadow_requests.items()):
+                    lbl = _fmt_labels({"upstream": upstream, "status": st})
+                    lines.append(f"aegis_shadow_requests_total{lbl} {count}")
+
             if self._latency_buckets:
                 lines.extend(
                     [
@@ -253,4 +270,5 @@ class MetricsRegistry:
                 "cache_hits": self._cache_events.get("hit", 0),
                 "cache_misses": self._cache_events.get("miss", 0),
                 "guardrail_matches": sum(self._guardrail_hits.values()),
+                "shadow_requests": sum(self._shadow_requests.values()),
             }

@@ -2,6 +2,16 @@
 
 All notable changes to **aegis-gate** are documented in this file.
 
+## [0.5.0] - 2026-12-14
+
+### Added
+
+- **Google Gemini Native Protocol (`ProviderType.GEMINI`)**: translates OpenAI `/v1/chat/completions` requests, JSON responses, and live SSE streams to/from Gemini `generateContent` / `streamGenerateContent?alt=sse`.
+- **Non-Blocking Traffic Shadowing (`[shadow]`)**: mirrors a configurable sample rate of live production requests in the background to a canary upstream without affecting client responses, exporting `aegis_shadow_requests_total` Prometheus metrics.
+- **HMAC-SHA256 Webhook Alerting (`[alerts]`)**: non-blocking webhook dispatcher signing payloads with `X-Aegis-Signature-256` on `circuit_opened`, `budget_exceeded`, and `guardrail_blocked` events with cooldown deduplication and `GET /admin/alerts` history.
+- **Runtime Config Hot-Reload (`POST /admin/config/reload`)**: atomically reloads routing strategy, upstreams, pricing, guardrails, shadow settings, and alert rules from disk without restarting the server or dropping tenant state.
+- **TypeScript SDK `@aegis-gate/sdk@0.5.0`**: added `gemini` provider type, `admin.reloadConfig()`, `admin.listAlerts()`, and `shadow_requests` telemetry.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

@@ -17,7 +17,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from aegis_gate import __version__
+from aegis_gate.alerts import AlertDispatcher
 from aegis_gate.cache import ResponseCache, compute_cache_key
+from aegis_gate.config import ConfigError, load_config
 from aegis_gate.guardrails import GuardrailEngine
 from aegis_gate.metrics import MetricsRegistry
 from aegis_gate.models import GatewayConfig, KeyScope, Tenant, UsageRecord, VirtualKey
@@ -26,6 +28,7 @@ from aegis_gate.protocol import (
     estimate_request_tokens,
     extract_openai_usage,
     translate_anthropic_sse_event,
+    translate_gemini_sse_event,
 )
 from aegis_gate.ratelimit import TenantRateLimiter
 from aegis_gate.router import AllUpstreamsFailedError, NoHealthyUpstreamError, UpstreamRouter
@@ -116,9 +119,42 @@ class AegisGateway:
         self.rate_limiter = TenantRateLimiter()
         self.guardrails = GuardrailEngine(config.guardrails)
         self.cache = ResponseCache(config.cache, store=self.store)
-        self.router = UpstreamRouter(config, self.metrics)
+        self.alerts = AlertDispatcher(config.alerts)
+        self.router = UpstreamRouter(
+            config,
+            self.metrics,
+            on_circuit_opened=self._on_circuit_opened,
+        )
         self._server: asyncio.Server | None = None
         self._console_dir = self._discover_console_dir(config.console_dir)
+
+    def _on_circuit_opened(self, upstream_name: str) -> None:
+        self.alerts.emit_background(
+            "circuit_opened",
+            f"circuit:{upstream_name}",
+            {"upstream": upstream_name, "state": "open"},
+        )
+
+    def reload_config(self, config_path: str | Path | None = None) -> dict[str, Any]:
+        """Atomically hot-reload routing, upstreams, guardrails, alerts, and pricing from disk."""
+        target = config_path or self.config.config_path
+        if not target:
+            raise ConfigError("No configuration file path associated with this gateway instance")
+        new_cfg = load_config(target)
+        # Preserve runtime server socket/db bindings while hot-reloading policies & upstreams
+        new_cfg.host = self.config.host
+        new_cfg.port = self.config.port
+        new_cfg.db_path = self.config.db_path
+        self.config = new_cfg
+        self.guardrails = GuardrailEngine(new_cfg.guardrails)
+        self.alerts.reconfigure(new_cfg.alerts)
+        self.router.reconfigure(new_cfg)
+        return {
+            "reloaded": True,
+            "config_path": new_cfg.config_path,
+            "upstreams": len(new_cfg.upstreams),
+            "routing_strategy": new_cfg.routing_strategy.value,
+        }
 
     @staticmethod
     def _discover_console_dir(configured: str | None) -> Path | None:
@@ -143,6 +179,8 @@ class AegisGateway:
         )
 
     async def stop(self) -> None:
+        await self.router.flush_shadow_tasks()
+        await self.alerts.flush()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -496,6 +534,16 @@ class AegisGateway:
                 severity="warning",
                 details={"model": model, "reason": budget_msg},
             )
+            self.alerts.emit_background(
+                "budget_exceeded",
+                f"budget:{tenant.id}",
+                {
+                    "tenant_id": tenant.id,
+                    "tenant": tenant.name,
+                    "model": model,
+                    "reason": budget_msg,
+                },
+            )
             self.metrics.record_request(
                 tenant=tenant.name,
                 upstream="gateway",
@@ -530,6 +578,16 @@ class AegisGateway:
                 sorted({m.rule for m in gr_outcome.matches})
             )
         if gr_outcome.blocked:
+            self.alerts.emit_background(
+                "guardrail_blocked",
+                f"guardrail:{tenant.id}:{gr_outcome.block_reason}",
+                {
+                    "tenant_id": tenant.id,
+                    "tenant": tenant.name,
+                    "model": model,
+                    "reason": gr_outcome.block_reason,
+                },
+            )
             self.metrics.record_request(
                 tenant=tenant.name,
                 upstream="gateway",
@@ -640,6 +698,10 @@ class AegisGateway:
             return
 
         resp_headers["X-Aegis-Upstream"] = result.upstream.name
+        if result.status_code == 200:
+            self.router.maybe_mirror_shadow(
+                req.path, sanitized_payload, result.upstream.name, traceparent
+            )
         prompt_toks, comp_toks, total_toks = extract_openai_usage(result.body)
         if result.status_code == 200 and total_toks == 0:
             prompt_toks = est_tokens
@@ -754,7 +816,7 @@ class AegisGateway:
 
         try:
             async for raw_chunk in dispatch.stream.iter_chunks():
-                if not dispatch.translated_from_anthropic:
+                if dispatch.protocol_translation == "none":
                     await _send_chunk(raw_chunk)
                     # Count delta tokens heuristically from streamed chunks
                     comp_toks += max(1, len(raw_chunk) // 24)
@@ -765,9 +827,14 @@ class AegisGateway:
                         stripped = line.strip()
                         if stripped.startswith("data:"):
                             ev_data = stripped[5:].strip()
-                            translated, usage_upd = translate_anthropic_sse_event(
-                                ev_data, completion_id, model
-                            )
+                            if dispatch.protocol_translation == "anthropic":
+                                translated, usage_upd = translate_anthropic_sse_event(
+                                    ev_data, completion_id, model
+                                )
+                            else:
+                                translated, usage_upd, _ = translate_gemini_sse_event(
+                                    ev_data, completion_id, model
+                                )
                             if "prompt_tokens" in usage_upd:
                                 prompt_toks = usage_upd["prompt_tokens"]
                             if "completion_tokens" in usage_upd:
@@ -1009,6 +1076,27 @@ class AegisGateway:
         if path == "/admin/cache/clear" and req.method == "POST":
             self.cache.clear()
             await _write_json(writer, 200, {"cleared": True}, headers=base_headers)
+            return
+
+        if path == "/admin/config/reload" and req.method == "POST":
+            try:
+                reload_info = self.reload_config()
+            except ConfigError as exc:
+                await _write_json(
+                    writer, 400, {"error": {"message": str(exc)}}, headers=base_headers
+                )
+                return
+            await _write_json(writer, 200, reload_info, headers=base_headers)
+            return
+
+        if path == "/admin/alerts" and req.method == "GET":
+            limit = int(req.query.get("limit", ["50"])[0])
+            await _write_json(
+                writer,
+                200,
+                {"alerts": self.alerts.recent_deliveries(limit=limit)},
+                headers=base_headers,
+            )
             return
 
         await _write_json(

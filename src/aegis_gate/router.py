@@ -6,6 +6,7 @@ import asyncio
 import json
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,8 +18,19 @@ from aegis_gate.http_client import (
     open_http_stream,
 )
 from aegis_gate.metrics import MetricsRegistry
-from aegis_gate.models import GatewayConfig, ProviderType, RoutingStrategy, UpstreamConfig
-from aegis_gate.protocol import anthropic_to_openai_response, openai_to_anthropic_request
+from aegis_gate.models import (
+    CircuitState,
+    GatewayConfig,
+    ProviderType,
+    RoutingStrategy,
+    UpstreamConfig,
+)
+from aegis_gate.protocol import (
+    anthropic_to_openai_response,
+    gemini_to_openai_response,
+    openai_to_anthropic_request,
+    openai_to_gemini_request,
+)
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -52,7 +64,7 @@ class StreamDispatchResult:
 
     upstream: UpstreamConfig
     stream: StreamingUpstreamResponse
-    translated_from_anthropic: bool
+    protocol_translation: str  # "none" | "anthropic" | "gemini"
     started_at: float
 
 
@@ -64,14 +76,99 @@ class UpstreamRouter:
         config: GatewayConfig,
         metrics: MetricsRegistry,
         rng: random.Random | None = None,
+        on_circuit_opened: Callable[[str], None] | None = None,
     ) -> None:
         self._cfg = config
         self._metrics = metrics
         self._rng = rng if rng is not None else random.Random()
+        self._on_circuit_opened = on_circuit_opened
         self._upstreams: dict[str, UpstreamConfig] = {u.name: u for u in config.upstreams}
         self._breakers: dict[str, UpstreamCircuitBreaker] = {
             u.name: UpstreamCircuitBreaker(u.name, config.circuit_breaker) for u in config.upstreams
         }
+        self._shadow_tasks: set[asyncio.Task[None]] = set()
+
+    def reconfigure(self, config: GatewayConfig) -> None:
+        """Hot-reload routing strategy, upstreams, shadow rules, and circuit breakers."""
+        self._cfg = config
+        new_upstreams = {u.name: u for u in config.upstreams}
+        new_breakers: dict[str, UpstreamCircuitBreaker] = {}
+        for u in config.upstreams:
+            if u.name in self._breakers:
+                new_breakers[u.name] = self._breakers[u.name]
+            else:
+                new_breakers[u.name] = UpstreamCircuitBreaker(u.name, config.circuit_breaker)
+        self._upstreams = new_upstreams
+        self._breakers = new_breakers
+
+    def _record_breaker_failure(self, breaker: UpstreamCircuitBreaker, latency_ms: float) -> None:
+        was_open = breaker.snapshot().state == CircuitState.OPEN
+        breaker.record_failure(latency_ms)
+        if (
+            not was_open
+            and breaker.snapshot().state == CircuitState.OPEN
+            and self._on_circuit_opened is not None
+        ):
+            self._on_circuit_opened(breaker.name)
+
+    def maybe_mirror_shadow(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        primary_upstream: str,
+        traceparent: str,
+    ) -> bool:
+        """Schedule non-blocking canary/shadow mirror of a request if sampling matches."""
+        shadow = self._cfg.shadow
+        if not shadow.enabled or not shadow.target_upstream or shadow.sample_rate <= 0.0:
+            return False
+        if shadow.target_upstream == primary_upstream:
+            return False
+        target = self._upstreams.get(shadow.target_upstream)
+        if target is None or not target.enabled:
+            return False
+        if shadow.sample_rate < 1.0 and self._rng.random() > shadow.sample_rate:
+            return False
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        task = loop.create_task(self._execute_shadow(target, endpoint, payload, traceparent))
+        self._shadow_tasks.add(task)
+        task.add_done_callback(self._shadow_tasks.discard)
+        return True
+
+    async def _execute_shadow(
+        self,
+        target: UpstreamConfig,
+        endpoint: str,
+        payload: dict[str, Any],
+        traceparent: str,
+    ) -> None:
+        shadow_payload = dict(payload)
+        shadow_payload["stream"] = False
+        url, headers, body_bytes, _ = self._build_upstream_request(
+            target, endpoint, shadow_payload, traceparent
+        )
+        try:
+            stream = await open_http_stream(
+                "POST",
+                url,
+                headers=headers,
+                body=body_bytes,
+                timeout=self._cfg.shadow.timeout_seconds,
+            )
+            await stream.read_all()
+            status_label = "ok" if 200 <= stream.status_code < 400 else f"http_{stream.status_code}"
+            self._metrics.record_shadow(target.name, status_label)
+        except Exception:
+            self._metrics.record_shadow(target.name, "error")
+
+    async def flush_shadow_tasks(self) -> None:
+        if self._shadow_tasks:
+            await asyncio.gather(*list(self._shadow_tasks), return_exceptions=True)
 
     def list_upstreams(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -178,8 +275,8 @@ class UpstreamRouter:
         endpoint: str,
         payload: dict[str, Any],
         traceparent: str,
-    ) -> tuple[str, dict[str, str], bytes, bool]:
-        """Build URL, headers, and JSON body for the target upstream protocol."""
+    ) -> tuple[str, dict[str, str], bytes, str]:
+        """Build URL, headers, JSON body, and translation mode for the target upstream."""
         requested_model = str(payload.get("model", ""))
         resolved_model = upstream.resolve_model(requested_model)
 
@@ -189,15 +286,24 @@ class UpstreamRouter:
             **upstream.extra_headers,
         }
 
-        translated_anthropic = False
+        translation = "none"
         if upstream.provider == ProviderType.ANTHROPIC and endpoint == "/v1/chat/completions":
-            translated_anthropic = True
+            translation = "anthropic"
             url = f"{upstream.base_url}/v1/messages"
             if upstream.api_key:
                 headers["x-api-key"] = upstream.api_key
             headers.setdefault("anthropic-version", "2023-06-01")
             anth_payload = openai_to_anthropic_request(payload, resolved_model)
             body_bytes = json.dumps(anth_payload).encode("utf-8")
+        elif upstream.provider == ProviderType.GEMINI and endpoint == "/v1/chat/completions":
+            translation = "gemini"
+            is_stream = bool(payload.get("stream", False))
+            action = "streamGenerateContent?alt=sse" if is_stream else "generateContent"
+            url = f"{upstream.base_url}/v1beta/models/{resolved_model}:{action}"
+            if upstream.api_key:
+                headers["x-goog-api-key"] = upstream.api_key
+            gemini_payload = openai_to_gemini_request(payload)
+            body_bytes = json.dumps(gemini_payload).encode("utf-8")
         else:
             url = f"{upstream.base_url}{endpoint}"
             if upstream.api_key:
@@ -207,7 +313,7 @@ class UpstreamRouter:
                 fwd["model"] = resolved_model
             body_bytes = json.dumps(fwd).encode("utf-8")
 
-        return url, headers, body_bytes, translated_anthropic
+        return url, headers, body_bytes, translation
 
     def _backoff_delay(self, attempt: int) -> float:
         base = self._cfg.retry_base_delay_seconds * (2**attempt)
@@ -238,7 +344,7 @@ class UpstreamRouter:
                 continue
 
             tried_any = True
-            url, headers, body_bytes, translated_anthropic = self._build_upstream_request(
+            url, headers, body_bytes, translation = self._build_upstream_request(
                 upstream, endpoint, payload, traceparent
             )
 
@@ -264,7 +370,7 @@ class UpstreamRouter:
                     latency_ms = (time.perf_counter() - t0) * 1000.0
                 except UpstreamConnectionError as exc:
                     latency_ms = (time.perf_counter() - t0) * 1000.0
-                    breaker.record_failure(latency_ms)
+                    self._record_breaker_failure(breaker, latency_ms)
                     last_error = f"{upstream.name}: {exc}"
                     last_status = 502
                     if not breaker.allow_request():
@@ -272,7 +378,7 @@ class UpstreamRouter:
                     continue
 
                 if resp.status_code in RETRYABLE_STATUS_CODES:
-                    breaker.record_failure(latency_ms)
+                    self._record_breaker_failure(breaker, latency_ms)
                     last_status = resp.status_code
                     last_error = f"{upstream.name} returned HTTP {resp.status_code}"
                     if not breaker.allow_request():
@@ -295,8 +401,10 @@ class UpstreamRouter:
 
                 breaker.record_success(latency_ms)
                 parsed: dict[str, Any] = json.loads(resp.body.decode("utf-8"))
-                if translated_anthropic:
+                if translation == "anthropic":
                     parsed = anthropic_to_openai_response(parsed, requested_model=model)
+                elif translation == "gemini":
+                    parsed = gemini_to_openai_response(parsed, requested_model=model)
                 return DispatchResult(
                     upstream=upstream,
                     status_code=resp.status_code,
@@ -333,7 +441,7 @@ class UpstreamRouter:
                 continue
 
             tried_any = True
-            url, headers, body_bytes, translated_anthropic = self._build_upstream_request(
+            url, headers, body_bytes, translation = self._build_upstream_request(
                 upstream, endpoint, payload, traceparent
             )
             headers["Accept"] = "text/event-stream"
@@ -348,14 +456,14 @@ class UpstreamRouter:
                     timeout=upstream.timeout_seconds,
                 )
             except UpstreamConnectionError as exc:
-                breaker.record_failure((time.perf_counter() - t0) * 1000.0)
+                self._record_breaker_failure(breaker, (time.perf_counter() - t0) * 1000.0)
                 last_error = f"{upstream.name}: {exc}"
                 last_status = 502
                 continue
 
             if stream.status_code in RETRYABLE_STATUS_CODES:
                 await stream.close()
-                breaker.record_failure((time.perf_counter() - t0) * 1000.0)
+                self._record_breaker_failure(breaker, (time.perf_counter() - t0) * 1000.0)
                 last_status = stream.status_code
                 last_error = f"{upstream.name} returned HTTP {stream.status_code}"
                 continue
@@ -363,7 +471,7 @@ class UpstreamRouter:
             return StreamDispatchResult(
                 upstream=upstream,
                 stream=stream,
-                translated_from_anthropic=translated_anthropic,
+                protocol_translation=translation,
                 started_at=t0,
             )
 

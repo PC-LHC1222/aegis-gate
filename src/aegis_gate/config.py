@@ -18,7 +18,9 @@ from aegis_gate.models import (
     ModelPricing,
     ProviderType,
     RoutingStrategy,
+    ShadowConfig,
     UpstreamConfig,
+    WebhookAlertConfig,
 )
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -107,6 +109,8 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
     cb = data.get("circuit_breaker", {})
     cache_raw = data.get("cache", {})
     gr_raw = data.get("guardrails", {})
+    shadow_raw = data.get("shadow", {})
+    alerts_raw = data.get("alerts", {})
     pricing_raw = data.get("pricing", {})
 
     strategy_str = str(routing.get("strategy", "priority")).lower()
@@ -184,6 +188,28 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
                 output_per_million=float(p_entry.get("output_per_million", 0.0)),
             )
 
+    shadow_rate = float(shadow_raw.get("sample_rate", 0.0))
+    if not (0.0 <= shadow_rate <= 1.0):
+        raise ConfigError("shadow.sample_rate must be between 0.0 and 1.0")
+    shadow_cfg = ShadowConfig(
+        enabled=bool(shadow_raw.get("enabled", False)),
+        target_upstream=str(shadow_raw.get("target_upstream", "")),
+        sample_rate=shadow_rate,
+        timeout_seconds=float(shadow_raw.get("timeout_seconds", 15.0)),
+    )
+
+    events_raw = alerts_raw.get(
+        "events", ["circuit_opened", "budget_exceeded", "guardrail_blocked"]
+    )
+    alerts_cfg = WebhookAlertConfig(
+        enabled=bool(alerts_raw.get("enabled", False)),
+        url=interpolate_env(str(alerts_raw.get("url", ""))),
+        secret=interpolate_env(str(alerts_raw.get("secret", ""))),
+        events=tuple(str(e) for e in events_raw),
+        cooldown_seconds=float(alerts_raw.get("cooldown_seconds", 60.0)),
+        timeout_seconds=float(alerts_raw.get("timeout_seconds", 5.0)),
+    )
+
     admin_token = interpolate_env(
         str(server.get("admin_token", os.environ.get("AEGIS_ADMIN_TOKEN", "")))
     )
@@ -203,6 +229,8 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
         circuit_breaker=cb_cfg,
         cache=cache_cfg,
         guardrails=gr_cfg,
+        shadow=shadow_cfg,
+        alerts=alerts_cfg,
         pricing=pricing,
     )
 
@@ -216,7 +244,9 @@ def load_config(path: Path | str) -> GatewayConfig:
         raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"Failed to parse TOML '{cfg_path}': {exc}") from exc
-    return parse_config_dict(raw)
+    cfg = parse_config_dict(raw)
+    cfg.config_path = str(cfg_path.resolve())
+    return cfg
 
 
 def generate_example_toml() -> str:

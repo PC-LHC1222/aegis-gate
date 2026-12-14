@@ -9,6 +9,7 @@ import type {
   AegisClientOptions,
   AegisResponse,
   AegisResponseMeta,
+  AlertDelivery,
   AuditEvent,
   CacheStatus,
   ChatCompletionChunk,
@@ -26,6 +27,7 @@ import type {
   ModelsListResponse,
   RateLimitMetadata,
   ReadinessResponse,
+  ReloadConfigResponse,
   RequestOptions,
   RevokeKeyResponse,
   Tenant,
@@ -250,6 +252,29 @@ export class AegisAdminClient {
       true,
     );
     return res.data;
+  }
+
+  async reloadConfig(opts?: RequestOptions): Promise<ReloadConfigResponse> {
+    const res = await this.requestJson<ReloadConfigResponse>(
+      "POST",
+      "/admin/config/reload",
+      undefined,
+      opts,
+      true,
+    );
+    return res.data;
+  }
+
+  async listAlerts(limit?: number, opts?: RequestOptions): Promise<AlertDelivery[]> {
+    const suffix = limit !== undefined ? `?limit=${limit}` : "";
+    const res = await this.requestJson<{ alerts: AlertDelivery[] }>(
+      "GET",
+      `/admin/alerts${suffix}`,
+      undefined,
+      opts,
+      true,
+    );
+    return res.data.alerts;
   }
 }
 

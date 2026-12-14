@@ -3,7 +3,7 @@
  * Telemetry Probes, and Admin Control Plane.
  */
 
-export type ProviderType = "openai" | "anthropic";
+export type ProviderType = "openai" | "anthropic" | "gemini";
 export type CircuitState = "closed" | "open" | "half_open";
 export type GuardrailAction = "audit" | "redact" | "block";
 export type KeyScope = "inference" | "admin" | "readonly";
@@ -220,6 +220,7 @@ export interface MetricsSnapshot {
   cache_hits: number;
   cache_misses: number;
   guardrail_matches: number;
+  shadow_requests?: number;
 }
 
 export interface CacheStats {
@@ -362,6 +363,22 @@ export interface AuditEvent {
 
 export interface ClearCacheResponse {
   cleared: true;
+}
+
+export interface ReloadConfigResponse {
+  reloaded: boolean;
+  config_path: string | null;
+  upstreams: number;
+  routing_strategy: string;
+}
+
+export interface AlertDelivery {
+  timestamp: number;
+  event_type: string;
+  dedupe_key: string;
+  delivered: boolean;
+  status_code: number | null;
+  payload: Record<string, unknown>;
 }
 
 export interface ListUsageParams {

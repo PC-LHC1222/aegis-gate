@@ -215,3 +215,141 @@ def extract_openai_usage(body: dict[str, Any]) -> tuple[int, int, int]:
     completion = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
     total = int(usage.get("total_tokens", prompt + completion) or (prompt + completion))
     return prompt, completion, total
+
+
+def openai_to_gemini_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate an OpenAI `/v1/chat/completions` request into Gemini `generateContent` JSON."""
+    system_parts: list[dict[str, str]] = []
+    contents: list[dict[str, Any]] = []
+
+    for msg in payload.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "user"))
+        content = msg.get("content", "")
+        text_parts: list[dict[str, str]] = []
+        if isinstance(content, str):
+            text_parts.append({"text": content})
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_parts.append({"text": part["text"]})
+
+        if role == "system":
+            system_parts.extend(text_parts)
+        else:
+            gemini_role = "model" if role == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": text_parts or [{"text": ""}]})
+
+    out: dict[str, Any] = {"contents": contents}
+    if system_parts:
+        out["systemInstruction"] = {"parts": system_parts}
+
+    gen_cfg: dict[str, Any] = {}
+    if "temperature" in payload:
+        gen_cfg["temperature"] = payload["temperature"]
+    if "top_p" in payload:
+        gen_cfg["topP"] = payload["top_p"]
+    if "max_tokens" in payload or "max_completion_tokens" in payload:
+        gen_cfg["maxOutputTokens"] = int(
+            payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024
+        )
+    if gen_cfg:
+        out["generationConfig"] = gen_cfg
+    return out
+
+
+def gemini_to_openai_response(gemini_body: dict[str, Any], requested_model: str) -> dict[str, Any]:
+    """Translate a Gemini `generateContent` response into OpenAI `chat.completion` JSON."""
+    text_chunks: list[str] = []
+    finish_reason = "stop"
+    candidates = gemini_body.get("candidates", [])
+    if isinstance(candidates, list) and candidates:
+        first = candidates[0]
+        if isinstance(first, dict):
+            content = first.get("content", {})
+            for part in content.get("parts", []):
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_chunks.append(part["text"])
+            raw_finish = str(first.get("finishReason", "STOP")).upper()
+            finish_map = {"STOP": "stop", "MAX_TOKENS": "length", "SAFETY": "content_filter"}
+            finish_reason = finish_map.get(raw_finish, "stop")
+
+    meta = gemini_body.get("usageMetadata", {})
+    prompt_tokens = int(meta.get("promptTokenCount", 0) or 0)
+    completion_tokens = int(meta.get("candidatesTokenCount", 0) or 0)
+    total_tokens = int(meta.get("totalTokenCount", prompt_tokens + completion_tokens) or 0)
+
+    return {
+        "id": f"chatcmpl-gem-{uuid.uuid4().hex[:14]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": requested_model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "".join(text_chunks)},
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+def translate_gemini_sse_event(
+    event_data: str,
+    completion_id: str,
+    requested_model: str,
+) -> tuple[bytes | None, dict[str, int], bool]:
+    """Translate one Gemini `streamGenerateContent?alt=sse` JSON data line to OpenAI SSE.
+
+    Returns `(openai_sse_bytes_or_None, token_usage_update, is_finished)`.
+    """
+    usage_update: dict[str, int] = {}
+    try:
+        parsed = json.loads(event_data)
+    except json.JSONDecodeError:
+        return None, usage_update, False
+
+    meta = parsed.get("usageMetadata", {})
+    if isinstance(meta, dict):
+        if "promptTokenCount" in meta:
+            usage_update["prompt_tokens"] = int(meta["promptTokenCount"])
+        if "candidatesTokenCount" in meta:
+            usage_update["completion_tokens"] = int(meta["candidatesTokenCount"])
+
+    text_chunks: list[str] = []
+    finished = False
+    finish_reason: str | None = None
+    candidates = parsed.get("candidates", [])
+    if isinstance(candidates, list) and candidates:
+        first = candidates[0]
+        if isinstance(first, dict):
+            for part in first.get("content", {}).get("parts", []):
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_chunks.append(part["text"])
+            if first.get("finishReason"):
+                finished = True
+                finish_reason = "length" if first["finishReason"] == "MAX_TOKENS" else "stop"
+
+    delta: dict[str, Any] = {}
+    if text_chunks:
+        delta["content"] = "".join(text_chunks)
+    if not delta and not finished:
+        return None, usage_update, False
+
+    chunk = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": requested_model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    encoded = f"data: {json.dumps(chunk)}\n\n".encode()
+    if finished:
+        encoded += b"data: [DONE]\n\n"
+    return encoded, usage_update, finished

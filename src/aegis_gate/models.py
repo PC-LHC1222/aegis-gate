@@ -12,6 +12,7 @@ class ProviderType(StrEnum):
 
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
+    GEMINI = "gemini"
 
 
 class RoutingStrategy(StrEnum):
@@ -125,6 +126,28 @@ class GuardrailConfig:
     custom_rules: tuple[GuardrailRuleConfig, ...] = ()
 
 
+@dataclass(frozen=True)
+class ShadowConfig:
+    """Non-blocking canary / traffic-shadowing configuration."""
+
+    enabled: bool = False
+    target_upstream: str = ""
+    sample_rate: float = 0.0
+    timeout_seconds: float = 15.0
+
+
+@dataclass(frozen=True)
+class WebhookAlertConfig:
+    """HMAC-signed webhook alert dispatcher configuration."""
+
+    enabled: bool = False
+    url: str = ""
+    secret: str = ""
+    events: tuple[str, ...] = ("circuit_opened", "budget_exceeded", "guardrail_blocked")
+    cooldown_seconds: float = 60.0
+    timeout_seconds: float = 5.0
+
+
 @dataclass
 class GatewayConfig:
     """Top-level configuration for aegis-gate."""
@@ -139,10 +162,13 @@ class GatewayConfig:
     retry_max_delay_seconds: float = 2.0
     max_body_bytes: int = 10 * 1024 * 1024
     console_dir: str | None = None
+    config_path: str | None = None
     upstreams: list[UpstreamConfig] = field(default_factory=list)
     circuit_breaker: CircuitBreakerConfig = field(default_factory=CircuitBreakerConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
     guardrails: GuardrailConfig = field(default_factory=GuardrailConfig)
+    shadow: ShadowConfig = field(default_factory=ShadowConfig)
+    alerts: WebhookAlertConfig = field(default_factory=WebhookAlertConfig)
     pricing: dict[str, ModelPricing] = field(default_factory=dict)
 
 

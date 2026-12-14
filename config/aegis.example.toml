@@ -1,0 +1,79 @@
+# aegis-gate production starter configuration
+# Supports ${ENV_VAR} and ${ENV_VAR:-default} environment variable interpolation.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+db_path = "./data/aegis_gate.db"
+admin_token = "${AEGIS_ADMIN_TOKEN:-change-me-admin-token}"
+require_auth = true
+max_body_bytes = 10485760
+
+[routing]
+strategy = "priority"          # priority | weighted | latency
+retry_base_delay_seconds = 0.15
+retry_max_delay_seconds = 2.0
+
+[circuit_breaker]
+failure_threshold = 5
+error_rate_threshold = 0.5
+window_seconds = 60.0
+recovery_timeout_seconds = 30.0
+half_open_max_calls = 2
+
+[cache]
+enabled = true
+ttl_seconds = 300.0
+max_entries = 2048
+persist_sqlite = false
+
+[guardrails]
+enabled = true
+default_action = "redact"      # audit | redact | block
+detect_credit_cards = true
+detect_ssn = true
+detect_emails = true
+detect_api_keys = true
+
+[[guardrails.rules]]
+name = "internal_project_code"
+pattern = "\\bPROJ-[0-9]{4,6}\\b"
+action = "redact"
+replacement = "[REDACTED:PROJECT_CODE]"
+enabled = true
+
+[[upstreams]]
+name = "openai-primary"
+provider = "openai"
+base_url = "${OPENAI_BASE_URL:-https://api.openai.com}"
+api_key = "${OPENAI_API_KEY}"
+models = ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "text-embedding-3-small", "text-embedding-3-large"]
+priority = 1
+weight = 100
+timeout_seconds = 60.0
+max_retries = 2
+enabled = true
+
+[[upstreams]]
+name = "anthropic-fallback"
+provider = "anthropic"
+base_url = "${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
+api_key = "${ANTHROPIC_API_KEY}"
+models = ["claude-sonnet-4", "claude-3-5-sonnet", "claude-3-5-haiku", "gpt-4o"]
+priority = 2
+weight = 50
+timeout_seconds = 60.0
+max_retries = 1
+enabled = true
+
+[upstreams.model_map]
+"gpt-4o" = "claude-sonnet-4"
+
+# Optional custom USD pricing overrides (per 1M tokens)
+[pricing."gpt-4o"]
+input_per_million = 2.50
+output_per_million = 10.00
+
+[pricing."claude-sonnet-4"]
+input_per_million = 3.00
+output_per_million = 15.00

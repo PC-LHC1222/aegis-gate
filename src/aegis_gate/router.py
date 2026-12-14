@@ -1,0 +1,374 @@
+"""Multi-upstream router with weighted/EWMA selection, circuit breaking, fallback, and retries."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from aegis_gate.circuit_breaker import UpstreamCircuitBreaker, UpstreamHealthSnapshot
+from aegis_gate.http_client import (
+    StreamingUpstreamResponse,
+    UpstreamConnectionError,
+    UpstreamResponse,
+    open_http_stream,
+)
+from aegis_gate.metrics import MetricsRegistry
+from aegis_gate.models import GatewayConfig, ProviderType, RoutingStrategy, UpstreamConfig
+from aegis_gate.protocol import anthropic_to_openai_response, openai_to_anthropic_request
+
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+
+
+class NoHealthyUpstreamError(Exception):
+    """Raised when no configured upstream can serve the requested model."""
+
+
+class AllUpstreamsFailedError(Exception):
+    """Raised when every candidate upstream failed after retries/fallbacks."""
+
+    def __init__(self, message: str, last_status: int = 502) -> None:
+        super().__init__(message)
+        self.last_status = last_status
+
+
+@dataclass(frozen=True)
+class DispatchResult:
+    """Result of a non-streaming upstream dispatch."""
+
+    upstream: UpstreamConfig
+    status_code: int
+    body: dict[str, Any]
+    latency_ms: float
+    attempts: int
+
+
+@dataclass(frozen=True)
+class StreamDispatchResult:
+    """Open upstream stream along with routing metadata."""
+
+    upstream: UpstreamConfig
+    stream: StreamingUpstreamResponse
+    translated_from_anthropic: bool
+    started_at: float
+
+
+class UpstreamRouter:
+    """Routes requests across multiple LLM upstreams with resilience & protocol translation."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        metrics: MetricsRegistry,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._cfg = config
+        self._metrics = metrics
+        self._rng = rng if rng is not None else random.Random()
+        self._upstreams: dict[str, UpstreamConfig] = {u.name: u for u in config.upstreams}
+        self._breakers: dict[str, UpstreamCircuitBreaker] = {
+            u.name: UpstreamCircuitBreaker(u.name, config.circuit_breaker) for u in config.upstreams
+        }
+
+    def list_upstreams(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for u in self._cfg.upstreams:
+            result.append(
+                {
+                    "name": u.name,
+                    "provider": u.provider.value,
+                    "base_url": u.base_url,
+                    "models": list(u.models),
+                    "priority": u.priority,
+                    "weight": u.weight,
+                    "enabled": u.enabled,
+                    "health": self._breakers[u.name].snapshot().to_dict(),
+                }
+            )
+        return result
+
+    def list_models(self) -> list[str]:
+        models: set[str] = set()
+        for u in self._cfg.upstreams:
+            if not u.enabled:
+                continue
+            for m in u.models:
+                if m != "*":
+                    models.add(m)
+            for alias in u.model_map:
+                models.add(alias)
+        return sorted(models)
+
+    def healthy_upstream_count(self) -> int:
+        count = 0
+        for u in self._cfg.upstreams:
+            if not u.enabled:
+                continue
+            snap = self._breakers[u.name].snapshot()
+            if snap.state.value != "open":
+                count += 1
+        return count
+
+    def circuit_states(self) -> dict[str, str]:
+        return {name: cb.snapshot().state.value for name, cb in self._breakers.items()}
+
+    def trip_upstream(self, name: str) -> UpstreamHealthSnapshot | None:
+        cb = self._breakers.get(name)
+        if cb is None:
+            return None
+        cb.force_open()
+        return cb.snapshot()
+
+    def reset_upstream(self, name: str) -> UpstreamHealthSnapshot | None:
+        cb = self._breakers.get(name)
+        if cb is None:
+            return None
+        cb.reset()
+        return cb.snapshot()
+
+    def record_stream_outcome(self, upstream_name: str, ok: bool, latency_ms: float) -> None:
+        cb = self._breakers.get(upstream_name)
+        if cb is None:
+            return
+        if ok:
+            cb.record_success(latency_ms)
+        else:
+            cb.record_failure(latency_ms)
+
+    def select_candidates(self, model: str) -> list[UpstreamConfig]:
+        """Return ordered candidate upstreams for `model` according to routing strategy."""
+        eligible = [u for u in self._cfg.upstreams if u.enabled and u.supports_model(model)]
+        if not eligible:
+            return []
+
+        strategy = self._cfg.routing_strategy
+        if strategy == RoutingStrategy.LATENCY:
+            # Prefer lower EWMA latency; untried upstreams (0.0ms) are tried first to gather samples
+            return sorted(
+                eligible,
+                key=lambda u: (self._breakers[u.name].ewma_latency_ms, u.priority, u.name),
+            )
+
+        if strategy == RoutingStrategy.WEIGHTED:
+            # Weighted randomized ordering without replacement
+            remaining = list(eligible)
+            ordered: list[UpstreamConfig] = []
+            while remaining:
+                total_weight = sum(u.weight for u in remaining)
+                pick = self._rng.uniform(0, total_weight)
+                acc = 0.0
+                chosen_idx = 0
+                for idx, u in enumerate(remaining):
+                    acc += u.weight
+                    if pick <= acc:
+                        chosen_idx = idx
+                        break
+                ordered.append(remaining.pop(chosen_idx))
+            return ordered
+
+        # Default: PRIORITY (ascending priority number, then higher weight)
+        return sorted(eligible, key=lambda u: (u.priority, -u.weight, u.name))
+
+    def _build_upstream_request(
+        self,
+        upstream: UpstreamConfig,
+        endpoint: str,
+        payload: dict[str, Any],
+        traceparent: str,
+    ) -> tuple[str, dict[str, str], bytes, bool]:
+        """Build URL, headers, and JSON body for the target upstream protocol."""
+        requested_model = str(payload.get("model", ""))
+        resolved_model = upstream.resolve_model(requested_model)
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "traceparent": traceparent,
+            **upstream.extra_headers,
+        }
+
+        translated_anthropic = False
+        if upstream.provider == ProviderType.ANTHROPIC and endpoint == "/v1/chat/completions":
+            translated_anthropic = True
+            url = f"{upstream.base_url}/v1/messages"
+            if upstream.api_key:
+                headers["x-api-key"] = upstream.api_key
+            headers.setdefault("anthropic-version", "2023-06-01")
+            anth_payload = openai_to_anthropic_request(payload, resolved_model)
+            body_bytes = json.dumps(anth_payload).encode("utf-8")
+        else:
+            url = f"{upstream.base_url}{endpoint}"
+            if upstream.api_key:
+                headers["Authorization"] = f"Bearer {upstream.api_key}"
+            fwd = dict(payload)
+            if resolved_model:
+                fwd["model"] = resolved_model
+            body_bytes = json.dumps(fwd).encode("utf-8")
+
+        return url, headers, body_bytes, translated_anthropic
+
+    def _backoff_delay(self, attempt: int) -> float:
+        base = self._cfg.retry_base_delay_seconds * (2**attempt)
+        capped = min(self._cfg.retry_max_delay_seconds, base)
+        return self._rng.uniform(0.0, capped)
+
+    async def dispatch_json(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        traceparent: str,
+    ) -> DispatchResult:
+        """Dispatch a non-streaming request with circuit breaking, retries, and fallback."""
+        model = str(payload.get("model", ""))
+        candidates = self.select_candidates(model)
+        if not candidates:
+            raise NoHealthyUpstreamError(f"No configured upstream supports model '{model}'")
+
+        last_error = "All upstreams rejected or failed"
+        last_status = 503
+        total_attempts = 0
+        tried_any = False
+
+        for upstream in candidates:
+            breaker = self._breakers[upstream.name]
+            if not breaker.allow_request():
+                last_error = f"Circuit breaker OPEN for upstream '{upstream.name}'"
+                continue
+
+            tried_any = True
+            url, headers, body_bytes, translated_anthropic = self._build_upstream_request(
+                upstream, endpoint, payload, traceparent
+            )
+
+            for attempt in range(upstream.max_retries + 1):
+                total_attempts += 1
+                if attempt > 0:
+                    self._metrics.record_retry(upstream.name)
+                    await asyncio.sleep(self._backoff_delay(attempt - 1))
+
+                t0 = time.perf_counter()
+                try:
+                    stream = await open_http_stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        body=body_bytes,
+                        timeout=upstream.timeout_seconds,
+                    )
+                    raw_body = await stream.read_all()
+                    resp = UpstreamResponse(
+                        status_code=stream.status_code, headers=stream.headers, body=raw_body
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                except UpstreamConnectionError as exc:
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    breaker.record_failure(latency_ms)
+                    last_error = f"{upstream.name}: {exc}"
+                    last_status = 502
+                    if not breaker.allow_request():
+                        break
+                    continue
+
+                if resp.status_code in RETRYABLE_STATUS_CODES:
+                    breaker.record_failure(latency_ms)
+                    last_status = resp.status_code
+                    last_error = f"{upstream.name} returned HTTP {resp.status_code}"
+                    if not breaker.allow_request():
+                        break
+                    continue
+
+                # Non-retryable 4xx (client error) does not trip the upstream circuit breaker
+                if resp.status_code >= 400:
+                    try:
+                        err_json = json.loads(resp.body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        err_json = {"error": {"message": resp.body.decode("utf-8", "replace")}}
+                    return DispatchResult(
+                        upstream=upstream,
+                        status_code=resp.status_code,
+                        body=err_json,
+                        latency_ms=latency_ms,
+                        attempts=total_attempts,
+                    )
+
+                breaker.record_success(latency_ms)
+                parsed: dict[str, Any] = json.loads(resp.body.decode("utf-8"))
+                if translated_anthropic:
+                    parsed = anthropic_to_openai_response(parsed, requested_model=model)
+                return DispatchResult(
+                    upstream=upstream,
+                    status_code=resp.status_code,
+                    body=parsed,
+                    latency_ms=latency_ms,
+                    attempts=total_attempts,
+                )
+
+        if not tried_any:
+            raise NoHealthyUpstreamError(
+                f"All upstreams for model '{model}' have OPEN circuit breakers"
+            )
+        raise AllUpstreamsFailedError(last_error, last_status=last_status)
+
+    async def dispatch_stream(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        traceparent: str,
+    ) -> StreamDispatchResult:
+        """Open a streaming upstream SSE response with circuit-breaker & fallback support."""
+        model = str(payload.get("model", ""))
+        candidates = self.select_candidates(model)
+        if not candidates:
+            raise NoHealthyUpstreamError(f"No configured upstream supports model '{model}'")
+
+        last_error = "All streaming upstreams failed"
+        last_status = 503
+        tried_any = False
+
+        for upstream in candidates:
+            breaker = self._breakers[upstream.name]
+            if not breaker.allow_request():
+                continue
+
+            tried_any = True
+            url, headers, body_bytes, translated_anthropic = self._build_upstream_request(
+                upstream, endpoint, payload, traceparent
+            )
+            headers["Accept"] = "text/event-stream"
+
+            t0 = time.perf_counter()
+            try:
+                stream = await open_http_stream(
+                    "POST",
+                    url,
+                    headers=headers,
+                    body=body_bytes,
+                    timeout=upstream.timeout_seconds,
+                )
+            except UpstreamConnectionError as exc:
+                breaker.record_failure((time.perf_counter() - t0) * 1000.0)
+                last_error = f"{upstream.name}: {exc}"
+                last_status = 502
+                continue
+
+            if stream.status_code in RETRYABLE_STATUS_CODES:
+                await stream.close()
+                breaker.record_failure((time.perf_counter() - t0) * 1000.0)
+                last_status = stream.status_code
+                last_error = f"{upstream.name} returned HTTP {stream.status_code}"
+                continue
+
+            return StreamDispatchResult(
+                upstream=upstream,
+                stream=stream,
+                translated_from_anthropic=translated_anthropic,
+                started_at=t0,
+            )
+
+        if not tried_any:
+            raise NoHealthyUpstreamError(
+                f"All upstreams for model '{model}' have OPEN circuit breakers"
+            )
+        raise AllUpstreamsFailedError(last_error, last_status=last_status)

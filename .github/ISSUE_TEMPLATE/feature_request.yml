@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new provider protocol, routing policy, guardrail rule, or SDK feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Enterprise Use Case
+      description: Describe the operational or architectural requirement.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design
+      description: Outline configuration schema, API endpoints, or SDK interfaces.
+    validations:
+      required: true

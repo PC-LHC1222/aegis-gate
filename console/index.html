@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>aegis-gate — Enterprise AI Gateway Control Plane</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">AG</div>
+        <div class="brand-text">
+          <h1>aegis-gate</h1>
+          <span class="brand-sub">Enterprise AI/LLM Control Plane</span>
+        </div>
+        <span id="health-pill" class="pill pill-muted">Connecting...</span>
+      </div>
+
+      <div class="topbar-controls">
+        <form id="auth-form" class="auth-bar" autocomplete="off">
+          <label for="admin-token-input" class="sr-only">Admin Token</label>
+          <input
+            id="admin-token-input"
+            type="password"
+            placeholder="Admin token or admin key..."
+            class="input input-sm"
+          />
+          <button type="submit" class="btn btn-primary btn-sm">Connect</button>
+          <button type="button" id="disconnect-btn" class="btn btn-ghost btn-sm" hidden>
+            Sign Out
+          </button>
+        </form>
+
+        <label class="toggle-control" title="Refresh active view every 5 seconds">
+          <input type="checkbox" id="auto-refresh-toggle" />
+          <span>Auto 5s</span>
+        </label>
+
+        <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">
+          Refresh
+        </button>
+      </div>
+    </header>
+
+    <nav class="tab-nav" aria-label="Control Plane Sections">
+      <button type="button" class="tab-btn active" data-tab="overview">Overview</button>
+      <button type="button" class="tab-btn" data-tab="upstreams">Upstreams &amp; Breakers</button>
+      <button type="button" class="tab-btn" data-tab="tenants">Tenants &amp; Keys</button>
+      <button type="button" class="tab-btn" data-tab="audit">Audit &amp; Usage</button>
+      <button type="button" class="tab-btn" data-tab="playground">Inference Playground</button>
+    </nav>
+
+    <div id="status-banner" class="banner" hidden></div>
+
+    <main class="main-content">
+      <section id="panel-overview" class="tab-panel active"></section>
+      <section id="panel-upstreams" class="tab-panel" hidden></section>
+      <section id="panel-tenants" class="tab-panel" hidden></section>
+      <section id="panel-audit" class="tab-panel" hidden></section>
+      <section id="panel-playground" class="tab-panel" hidden></section>
+    </main>
+  </div>
+
+  <div id="secret-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h2 id="modal-title">Virtual API Key Issued</h2>
+        <button type="button" id="modal-close-btn" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <p class="modal-note">
+        Copy and store this secret now. For security, aegis-gate only stores a cryptographic hash and
+        will never display this key again.
+      </p>
+      <div class="secret-box">
+        <code id="modal-secret-value"></code>
+        <button type="button" id="modal-copy-btn" class="btn btn-primary btn-sm">Copy</button>
+      </div>
+      <div class="modal-meta" id="modal-key-meta"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/ui/dist/main.js"></script>
+</body>
+</html>

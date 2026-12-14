@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a bug in the Python gateway, TypeScript SDK, or Admin Console
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Python Gateway (aegis_gate)
+        - TypeScript SDK (@aegis-gate/sdk)
+        - Admin Console (console/)
+        - Deployment / Docker / Prometheus
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Reproduction Steps
+      description: Include sanitized config/request snippets (remove all real API keys).
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Runtime Environment
+      placeholder: "aegis-gate 0.1.0, Python 3.13, Node 22, Linux"
+    validations:
+      required: true

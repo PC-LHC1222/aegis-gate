@@ -311,6 +311,7 @@ priority = 2
             assert json.loads(reloaded.body)["routing_strategy"] == "latency"
 
             # Now email is redacted instead of blocked, while same virtual key still works!
+            # Under latency-based routing, either openai-primary or gemini-canary may win.
             after_reload = await http_request(
                 "POST",
                 f"{base}/v1/chat/completions",
@@ -323,7 +324,13 @@ priority = 2
                 ).encode(),
             )
             assert after_reload.status_code == 200
-            assert "[REDACTED:EMAIL]" in primary.received_bodies[-1]["messages"][0]["content"]
+            assert "email" in after_reload.headers.get("x-aegis-guardrails", "")
+            chosen_upstream = after_reload.headers["x-aegis-upstream"]
+            if chosen_upstream == "openai-primary":
+                assert "[REDACTED:EMAIL]" in primary.received_bodies[-1]["messages"][0]["content"]
+            else:
+                assert chosen_upstream == "gemini-canary"
+                assert "[REDACTED:EMAIL]" in gem_requests[-1][1]["contents"][0]["parts"][0]["text"]
         finally:
             await gw.stop()
             await primary.stop()

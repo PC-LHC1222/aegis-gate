@@ -195,14 +195,15 @@ class GuardrailEngine:
                             if is_blk and not blocked:
                                 blocked, block_reason = True, reason
 
-        # System prompt (Anthropic top-level `system`)
-        if isinstance(cloned.get("system"), str):
-            new_sys, is_blk, reason = self._inspect_text(cloned["system"], "system", matches)
-            cloned["system"] = new_sys
-            if is_blk and not blocked:
-                blocked, block_reason = True, reason
+        # System prompt (Anthropic top-level `system` and Responses `instructions`)
+        for top_field in ("system", "instructions"):
+            if isinstance(cloned.get(top_field), str):
+                new_val, is_blk, reason = self._inspect_text(cloned[top_field], top_field, matches)
+                cloned[top_field] = new_val
+                if is_blk and not blocked:
+                    blocked, block_reason = True, reason
 
-        # Embeddings / Responses `input`
+        # Embeddings / Responses `input` (str, list[str], or list[message/content dicts])
         inp = cloned.get("input")
         if isinstance(inp, str):
             new_inp, is_blk, reason = self._inspect_text(inp, "input", matches)
@@ -216,6 +217,33 @@ class GuardrailEngine:
                     inp[idx] = new_item
                     if is_blk and not blocked:
                         blocked, block_reason = True, reason
+                elif isinstance(item, dict):
+                    content = item.get("content")
+                    if isinstance(content, str):
+                        new_content, is_blk, reason = self._inspect_text(
+                            content, f"input[{idx}].content", matches
+                        )
+                        item["content"] = new_content
+                        if is_blk and not blocked:
+                            blocked, block_reason = True, reason
+                    elif isinstance(content, list):
+                        for part_idx, part in enumerate(content):
+                            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                                new_part, is_blk, reason = self._inspect_text(
+                                    part["text"],
+                                    f"input[{idx}].content[{part_idx}].text",
+                                    matches,
+                                )
+                                part["text"] = new_part
+                                if is_blk and not blocked:
+                                    blocked, block_reason = True, reason
+                    if isinstance(item.get("text"), str):
+                        new_txt, is_blk, reason = self._inspect_text(
+                            item["text"], f"input[{idx}].text", matches
+                        )
+                        item["text"] = new_txt
+                        if is_blk and not blocked:
+                            blocked, block_reason = True, reason
 
         return GuardrailOutcome(
             blocked=blocked,

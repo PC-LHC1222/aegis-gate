@@ -77,6 +77,46 @@ def test_luhn_and_guardrails_redact_and_block() -> None:
     assert "secret_codename" in blocked_res.block_reason
 
 
+def test_guardrails_inspects_responses_instructions_and_structured_input() -> None:
+    engine = GuardrailEngine(
+        GuardrailConfig(
+            enabled=True,
+            default_action=GuardrailAction.REDACT,
+            custom_rules=(
+                GuardrailRuleConfig(
+                    name="secret_codename",
+                    pattern=r"\bOMEGA-\d{4}\b",
+                    action=GuardrailAction.BLOCK,
+                ),
+            ),
+        )
+    )
+    payload = {
+        "model": "gpt-4o",
+        "instructions": "Always cc security-audit@example.com",
+        "input": [
+            {"role": "user", "content": "Contact alice@example.com"},
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Reply to bob@example.com"}],
+            },
+        ],
+    }
+    outcome = engine.evaluate_payload(payload)
+    assert outcome.blocked is False
+    assert outcome.payload["instructions"] == "Always cc [REDACTED:EMAIL]"
+    assert outcome.payload["input"][0]["content"] == "Contact [REDACTED:EMAIL]"
+    assert outcome.payload["input"][1]["content"][0]["text"] == "Reply to [REDACTED:EMAIL]"
+    paths = {m.field_path for m in outcome.matches}
+    assert paths == {"instructions", "input[0].content", "input[1].content[0].text"}
+
+    blocked = engine.evaluate_payload(
+        {"model": "gpt-4o", "instructions": "Reference OMEGA-1234", "input": "ok"}
+    )
+    assert blocked.blocked is True
+    assert "secret_codename" in blocked.block_reason
+
+
 def test_protocol_translation_cost_and_cache() -> None:
     oai_req = {
         "model": "gpt-4o",

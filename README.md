@@ -50,7 +50,19 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Install & Initialize Gateway (Python 3.11+)
+### 0. 10-Second Zero-API-Key Live Demo
+
+Try the entire gateway (OpenAI + Anthropic + Gemini routing, semantic cache, PII redaction, Prometheus metrics, and the `/ui` Admin Console) locally without any external API keys:
+
+```bash
+git clone https://github.com/PC-LHC1222/aegis-gate.git
+cd aegis-gate
+pip install -e .
+python examples/live_demo.py
+# Open http://127.0.0.1:8080/ui (Admin Token: demo-admin-token-2026)
+```
+
+### 1. Production Setup (Python 3.11+)
 
 ```bash
 git clone https://github.com/PC-LHC1222/aegis-gate.git
@@ -176,6 +188,6 @@ cd packages/sdk && npm install && npm run build && npm test
 cd console && npm install && npm run build
 ```
 
-## Contributing & License
+## Contributing, Publishing & License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/PUBLISHING.md](docs/PUBLISHING.md), and [SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).

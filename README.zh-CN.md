@@ -25,6 +25,18 @@
 
 ## 快速上手
 
+### 10 秒免密钥体验（无需任何外部 API Key）
+
+```bash
+git clone https://github.com/PC-LHC1222/aegis-gate.git
+cd aegis-gate
+pip install -e .
+python examples/live_demo.py
+# 浏览器打开 http://127.0.0.1:8080/ui（Admin Token: demo-admin-token-2026）
+```
+
+### 生产配置启动
+
 ```bash
 git clone https://github.com/PC-LHC1222/aegis-gate.git
 cd aegis-gate

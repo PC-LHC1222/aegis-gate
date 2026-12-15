@@ -16,12 +16,25 @@
     "dist",
     "README.md"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PC-LHC1222/aegis-gate.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://github.com/PC-LHC1222/aegis-gate#typescript-sdk",
+  "bugs": {
+    "url": "https://github.com/PC-LHC1222/aegis-gate/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=18.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:test": "tsc -p tsconfig.test.json",
+    "prepublishOnly": "npm run build && npm test",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/sdk.test.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit"
   },
@@ -31,6 +44,7 @@
     "llm-gateway",
     "openai",
     "anthropic",
+    "gemini",
     "typescript",
     "sse"
   ],

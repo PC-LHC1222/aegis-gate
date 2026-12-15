@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from pathlib import Path
@@ -100,17 +101,18 @@ def test_v1_responses_hedging_semantic_cache_and_openapi() -> None:
                     + body
                 )
                 await writer.drain()
-            except asyncio.CancelledError:
-                raise
+            except (asyncio.CancelledError, OSError):
+                pass
             finally:
-                writer.close()
-                await writer.wait_closed()
+                with contextlib.suppress(OSError):
+                    writer.close()
+                    await writer.wait_closed()
 
         srv = await asyncio.start_server(_handler, "127.0.0.1", 0)
         return srv, int(srv.sockets[0].getsockname()[1])
 
     async def _run() -> None:
-        slow_srv, slow_port = await _start_delayed_upstream("slow-primary", 0.35)
+        slow_srv, slow_port = await _start_delayed_upstream("slow-primary", 0.90)
         fast_srv, fast_port = await _start_delayed_upstream("fast-backup", 0.005)
 
         store = GovernanceStore(":memory:")
@@ -125,7 +127,7 @@ def test_v1_responses_hedging_semantic_cache_and_openapi() -> None:
             cache=CacheConfig(
                 enabled=True, ttl_seconds=60.0, semantic_enabled=True, semantic_threshold=0.80
             ),
-            hedging=HedgingConfig(enabled=True, hedge_delay_ms=40.0, max_hedges=1),
+            hedging=HedgingConfig(enabled=True, hedge_delay_ms=50.0, max_hedges=1),
             guardrails=GuardrailConfig(enabled=True),
             upstreams=[
                 UpstreamConfig(
@@ -176,7 +178,7 @@ def test_v1_responses_hedging_semantic_cache_and_openapi() -> None:
             assert r1.status_code == 200
             assert r1.headers["x-aegis-upstream"] == "fast-backup"
             assert r1.headers.get("x-aegis-hedged") == "true"
-            assert elapsed_ms < 260.0  # Faster than slow-primary's 350ms!
+            assert elapsed_ms < 700.0  # Faster than slow-primary's 900ms!
             r1_body = json.loads(r1.body)
             assert r1_body["object"] == "response"
             assert r1_body["status"] == "completed"

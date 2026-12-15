@@ -138,7 +138,7 @@ async def open_http_stream(
         "Host": f"{host}:{port}" if parsed.port else host,
         "Connection": "close",
         "Accept-Encoding": "identity",
-        "User-Agent": "aegis-gate/1.0.0",
+        "User-Agent": "aegis-gate/1.0.1",
     }
     if body:
         req_headers["Content-Length"] = str(len(body))
@@ -183,7 +183,7 @@ async def open_http_stream(
     except TimeoutError as exc:
         writer.close()
         raise UpstreamTimeoutError(f"Timed out waiting for response from {url}") from exc
-    except Exception:
+    except BaseException:
         writer.close()
         raise
 

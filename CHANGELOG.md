@@ -2,6 +2,13 @@
 
 All notable changes to **aegis-gate** are documented in this file.
 
+## [1.0.1] - 2026-12-15
+
+### Fixed
+
+- Close upstream TCP writers cleanly on `asyncio.CancelledError` (`BaseException`) in `open_http_stream` to prevent socket leaks when tail-latency hedged requests cancel slower in-flight attempts (especially on macOS/BSD kqueue).
+- Hardened tail-latency hedging integration test margins against shared CI runner jitter.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

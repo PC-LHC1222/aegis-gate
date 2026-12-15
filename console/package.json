@@ -1,6 +1,6 @@
 {
   "name": "@aegis-gate/console",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "TypeScript Admin Control Plane dashboard served by aegis-gate at /ui.",
   "type": "module",

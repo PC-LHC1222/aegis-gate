@@ -71,6 +71,8 @@ class UpstreamConfig:
     max_retries: int = 2
     extra_headers: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
+    discover_models: bool = False
+    discover_interval_seconds: float = 60.0
 
     def supports_model(self, model: str) -> bool:
         if "*" in self.models:
@@ -172,6 +174,8 @@ class GatewayConfig:
     retry_base_delay_seconds: float = 0.15
     retry_max_delay_seconds: float = 2.0
     max_body_bytes: int = 10 * 1024 * 1024
+    cors_origins: tuple[str, ...] = ("*",)
+    admin_cors_origins: tuple[str, ...] | None = None
     console_dir: str | None = None
     config_path: str | None = None
     upstreams: list[UpstreamConfig] = field(default_factory=list)

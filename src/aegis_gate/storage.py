@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -34,13 +36,28 @@ def _month_start_utc(now: float) -> float:
 class GovernanceStore:
     """Thread-safe SQLite WAL persistence layer for multi-tenant governance and cost ledgers."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        *,
+        last_used_debounce_seconds: float = 60.0,
+    ) -> None:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._closed = False
+        # reservation_id -> (tenant_id, reserved_usd, timestamp)
+        self._reservations: dict[str, tuple[str, float, float]] = {}
+        # Async batched write queues & last_used_at debounce state
+        self._last_used_debounce_seconds = max(0.0, last_used_debounce_seconds)
+        self._last_used_persisted: dict[str, float] = {}
+        self._pending_usage: list[UsageRecord] = []
+        self._pending_audits: list[AuditEvent] = []
+        self._pending_touches: dict[str, float] = {}
+        self._flush_task: asyncio.Task[None] | None = None
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -119,8 +136,116 @@ class GovernanceStore:
             )
             self._conn.commit()
 
+    def flush_pending_writes(self) -> int:
+        """Atomically flush queued usage, audit, and debounced last_used_at writes in one txn."""
+        with self._lock:
+            if self._closed:
+                return 0
+            usage_batch = self._pending_usage
+            audit_batch = self._pending_audits
+            touch_batch = self._pending_touches
+            total = len(usage_batch) + len(audit_batch) + len(touch_batch)
+            if total == 0:
+                return 0
+
+            if usage_batch:
+                self._conn.executemany(
+                    """
+                    INSERT INTO usage_ledger (
+                        id, timestamp, trace_id, tenant_id, key_id, upstream, model,
+                        prompt_tokens, completion_tokens, total_tokens, cost_usd,
+                        latency_ms, status_code, cached, streamed
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            r.id,
+                            r.timestamp,
+                            r.trace_id,
+                            r.tenant_id,
+                            r.key_id,
+                            r.upstream,
+                            r.model,
+                            r.prompt_tokens,
+                            r.completion_tokens,
+                            r.total_tokens,
+                            r.cost_usd,
+                            r.latency_ms,
+                            r.status_code,
+                            1 if r.cached else 0,
+                            1 if r.streamed else 0,
+                        )
+                        for r in usage_batch
+                    ],
+                )
+            if audit_batch:
+                self._conn.executemany(
+                    """
+                    INSERT INTO audit_events (
+                        id, timestamp, trace_id, tenant_id, event_type, severity, details
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            e.id,
+                            e.timestamp,
+                            e.trace_id,
+                            e.tenant_id,
+                            e.event_type,
+                            e.severity,
+                            json.dumps(e.details),
+                        )
+                        for e in audit_batch
+                    ],
+                )
+            if touch_batch:
+                self._conn.executemany(
+                    "UPDATE virtual_keys SET last_used_at = ? WHERE id = ?",
+                    [(ts, kid) for kid, ts in touch_batch.items()],
+                )
+            self._conn.commit()
+            self._pending_usage = []
+            self._pending_audits = []
+            self._pending_touches = {}
+            return total
+
+    def _has_pending_writes(self) -> bool:
+        with self._lock:
+            return bool(self._pending_usage or self._pending_audits or self._pending_touches)
+
+    def _schedule_async_flush(self) -> None:
+        if self._closed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = loop.create_task(self._run_async_flush())
+
+    async def _run_async_flush(self) -> None:
+        # Yield once to let concurrent same-tick completions coalesce into a single SQLite batch
+        await asyncio.sleep(0)
+        while not self._closed and self._has_pending_writes():
+            await asyncio.to_thread(self.flush_pending_writes)
+
+    async def drain_async(self) -> int:
+        """Await in-flight background SQLite flush tasks and drain any remaining queued writes."""
+        if self._flush_task is not None and not self._flush_task.done():
+            with contextlib.suppress(Exception):
+                await self._flush_task
+        self._flush_task = None
+        if self._closed:
+            return 0
+        return await asyncio.to_thread(self.flush_pending_writes)
+
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            with contextlib.suppress(sqlite3.Error):
+                self.flush_pending_writes()
+            self._closed = True
             self._conn.close()
 
     # --- Tenants ---
@@ -304,12 +429,15 @@ class GovernanceStore:
             last_used_at=float(row["last_used_at"]) if row["last_used_at"] is not None else None,
         )
 
-    def authenticate_key(self, raw_key: str) -> tuple[VirtualKey, Tenant] | None:
-        """Constant-time verification of a virtual API key."""
+    def authenticate_key(
+        self, raw_key: str, *, update_last_used: bool = True, now: float | None = None
+    ) -> tuple[VirtualKey, Tenant] | None:
+        """Constant-time verification of a virtual API key with debounced `last_used_at`."""
         parts = raw_key.split("_", 2)
         if len(parts) < 3 or parts[0] != "ag":
             return None
         prefix = f"{parts[0]}_{parts[1]}"
+        ts = time.time() if now is None else now
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM virtual_keys WHERE key_prefix = ?", (prefix,)
@@ -324,17 +452,43 @@ class GovernanceStore:
                     tenant = self.get_tenant(vk.tenant_id)
                     if tenant is None or not tenant.enabled:
                         return None
-                    now = time.time()
-                    self._conn.execute(
-                        "UPDATE virtual_keys SET last_used_at = ? WHERE id = ?",
-                        (now, vk.id),
-                    )
-                    self._conn.commit()
+                    if update_last_used:
+                        last_ts = self._last_used_persisted.get(vk.id, vk.last_used_at or 0.0)
+                        if (ts - last_ts) >= self._last_used_debounce_seconds:
+                            self._conn.execute(
+                                "UPDATE virtual_keys SET last_used_at = ? WHERE id = ?",
+                                (ts, vk.id),
+                            )
+                            self._conn.commit()
+                            self._last_used_persisted[vk.id] = ts
                     return vk, tenant
         return None
 
+    async def authenticate_key_async(
+        self, raw_key: str, *, now: float | None = None
+    ) -> tuple[VirtualKey, Tenant] | None:
+        """Non-blocking key verification offloading SQLite reads & debounced last_used_at writes."""
+        ts = time.time() if now is None else now
+        auth_pair = await asyncio.to_thread(
+            self.authenticate_key, raw_key, update_last_used=False, now=ts
+        )
+        if auth_pair is None:
+            return None
+        vk, _ = auth_pair
+        should_flush = False
+        with self._lock:
+            last_ts = self._last_used_persisted.get(vk.id, vk.last_used_at or 0.0)
+            if (ts - last_ts) >= self._last_used_debounce_seconds:
+                self._pending_touches[vk.id] = ts
+                self._last_used_persisted[vk.id] = ts
+                should_flush = True
+        if should_flush:
+            self._schedule_async_flush()
+        return auth_pair
+
     def list_virtual_keys(self, tenant_id: str | None = None) -> list[VirtualKey]:
         with self._lock:
+            self.flush_pending_writes()
             if tenant_id is not None:
                 rows = self._conn.execute(
                     "SELECT * FROM virtual_keys WHERE tenant_id = ? ORDER BY created_at DESC",
@@ -354,38 +508,69 @@ class GovernanceStore:
 
     # --- Usage & Budget Ledger ---
 
+    def _insert_usage_locked(self, record: UsageRecord) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO usage_ledger (
+                id, timestamp, trace_id, tenant_id, key_id, upstream, model,
+                prompt_tokens, completion_tokens, total_tokens, cost_usd,
+                latency_ms, status_code, cached, streamed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.id,
+                record.timestamp,
+                record.trace_id,
+                record.tenant_id,
+                record.key_id,
+                record.upstream,
+                record.model,
+                record.prompt_tokens,
+                record.completion_tokens,
+                record.total_tokens,
+                record.cost_usd,
+                record.latency_ms,
+                record.status_code,
+                1 if record.cached else 0,
+                1 if record.streamed else 0,
+            ),
+        )
+        self._conn.commit()
+
     def record_usage(self, record: UsageRecord) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO usage_ledger (
-                    id, timestamp, trace_id, tenant_id, key_id, upstream, model,
-                    prompt_tokens, completion_tokens, total_tokens, cost_usd,
-                    latency_ms, status_code, cached, streamed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.id,
-                    record.timestamp,
-                    record.trace_id,
-                    record.tenant_id,
-                    record.key_id,
-                    record.upstream,
-                    record.model,
-                    record.prompt_tokens,
-                    record.completion_tokens,
-                    record.total_tokens,
-                    record.cost_usd,
-                    record.latency_ms,
-                    record.status_code,
-                    1 if record.cached else 0,
-                    1 if record.streamed else 0,
-                ),
-            )
-            self._conn.commit()
+            self._insert_usage_locked(record)
+
+    def _get_reserved_spend_locked(self, tenant_id: str, now: float) -> tuple[float, float]:
+        day_start = _day_start_utc(now)
+        month_start = _month_start_utc(now)
+        daily_res = 0.0
+        monthly_res = 0.0
+        for r_tenant, amount, r_ts in self._reservations.values():
+            if r_tenant != tenant_id:
+                continue
+            if r_ts >= day_start:
+                daily_res += amount
+            if r_ts >= month_start:
+                monthly_res += amount
+        return daily_res, monthly_res
+
+    def _get_pending_usage_spend_locked(self, tenant_id: str, now: float) -> tuple[float, float]:
+        day_start = _day_start_utc(now)
+        month_start = _month_start_utc(now)
+        daily_p = 0.0
+        monthly_p = 0.0
+        for rec in self._pending_usage:
+            if rec.tenant_id != tenant_id:
+                continue
+            if rec.timestamp >= day_start:
+                daily_p += rec.cost_usd
+            if rec.timestamp >= month_start:
+                monthly_p += rec.cost_usd
+        return daily_p, monthly_p
 
     def get_tenant_spend(self, tenant_id: str, now: float | None = None) -> tuple[float, float]:
-        """Return `(daily_spend_usd, monthly_spend_usd)` for `tenant_id`."""
+        """Return `(daily_spend_usd, monthly_spend_usd)` for `tenant_id` (committed + queued)."""
         ts = time.time() if now is None else now
         day_start = _day_start_utc(ts)
         month_start = _month_start_utc(ts)
@@ -400,34 +585,110 @@ class GovernanceStore:
                 "WHERE tenant_id = ? AND timestamp >= ?",
                 (tenant_id, month_start),
             ).fetchone()[0]
-        return float(daily), float(monthly)
+            p_daily, p_monthly = self._get_pending_usage_spend_locked(tenant_id, ts)
+        return float(daily) + p_daily, float(monthly) + p_monthly
 
     def check_budget(
         self, tenant: Tenant, estimated_cost_usd: float = 0.0, now: float | None = None
     ) -> tuple[bool, str, float, float]:
-        """Check whether tenant is within daily and monthly USD budgets."""
-        daily, monthly = self.get_tenant_spend(tenant.id, now=now)
-        if tenant.daily_budget_usd > 0 and (daily + estimated_cost_usd) > tenant.daily_budget_usd:
-            return (
-                False,
-                f"Daily budget exceeded (${daily:.4f} / ${tenant.daily_budget_usd:.2f})",
-                daily,
-                monthly,
-            )
+        """Check whether tenant is within daily and monthly USD budgets (including active holds)."""
+        ts = time.time() if now is None else now
+        with self._lock:
+            daily, monthly = self.get_tenant_spend(tenant.id, now=ts)
+            res_daily, res_monthly = self._get_reserved_spend_locked(tenant.id, ts)
+            eff_daily = daily + res_daily
+            eff_monthly = monthly + res_monthly
         if (
-            tenant.monthly_budget_usd > 0
-            and (monthly + estimated_cost_usd) > tenant.monthly_budget_usd
+            tenant.daily_budget_usd > 0
+            and (eff_daily + estimated_cost_usd) > tenant.daily_budget_usd
         ):
             return (
                 False,
-                f"Monthly budget exceeded (${monthly:.4f} / ${tenant.monthly_budget_usd:.2f})",
-                daily,
-                monthly,
+                f"Daily budget exceeded (${eff_daily:.4f} / ${tenant.daily_budget_usd:.2f})",
+                eff_daily,
+                eff_monthly,
             )
-        return True, "", daily, monthly
+        if (
+            tenant.monthly_budget_usd > 0
+            and (eff_monthly + estimated_cost_usd) > tenant.monthly_budget_usd
+        ):
+            return (
+                False,
+                f"Monthly budget exceeded (${eff_monthly:.4f} / ${tenant.monthly_budget_usd:.2f})",
+                eff_daily,
+                eff_monthly,
+            )
+        return True, "", eff_daily, eff_monthly
+
+    def reserve_budget(
+        self, tenant: Tenant, estimated_cost_usd: float = 0.0, now: float | None = None
+    ) -> tuple[bool, str, str | None, float, float]:
+        """Atomically verify budgets and place an in-flight USD hold to prevent TOCTOU overshoot."""
+        ts = time.time() if now is None else now
+        hold = max(0.0, estimated_cost_usd)
+        with self._lock:
+            daily, monthly = self.get_tenant_spend(tenant.id, now=ts)
+            res_daily, res_monthly = self._get_reserved_spend_locked(tenant.id, ts)
+            eff_daily = daily + res_daily
+            eff_monthly = monthly + res_monthly
+            if tenant.daily_budget_usd > 0 and (eff_daily + hold) > tenant.daily_budget_usd:
+                return (
+                    False,
+                    f"Daily budget exceeded (${eff_daily:.4f} / ${tenant.daily_budget_usd:.2f})",
+                    None,
+                    eff_daily,
+                    eff_monthly,
+                )
+            if tenant.monthly_budget_usd > 0 and (eff_monthly + hold) > tenant.monthly_budget_usd:
+                return (
+                    False,
+                    f"Monthly budget exceeded (${eff_monthly:.4f} / ${tenant.monthly_budget_usd:.2f})",
+                    None,
+                    eff_daily,
+                    eff_monthly,
+                )
+            res_id = f"res_{uuid.uuid4().hex[:12]}"
+            self._reservations[res_id] = (tenant.id, hold, ts)
+            return True, "", res_id, eff_daily, eff_monthly
+
+    async def reserve_budget_async(
+        self, tenant: Tenant, estimated_cost_usd: float = 0.0, now: float | None = None
+    ) -> tuple[bool, str, str | None, float, float]:
+        """Non-blocking wrapper around `reserve_budget` using `asyncio.to_thread`."""
+        return await asyncio.to_thread(
+            self.reserve_budget, tenant, estimated_cost_usd=estimated_cost_usd, now=now
+        )
+
+    def settle_budget(self, reservation_id: str | None, record: UsageRecord | None = None) -> None:
+        """Atomically commit actual usage cost and release the corresponding in-flight hold."""
+        with self._lock:
+            if record is not None:
+                self._insert_usage_locked(record)
+            if reservation_id is not None:
+                self._reservations.pop(reservation_id, None)
+
+    def enqueue_settle_budget(
+        self, reservation_id: str | None, record: UsageRecord | None = None
+    ) -> None:
+        """Non-blocking settle: move hold -> queued usage atomically and schedule async flush."""
+        with self._lock:
+            if record is not None:
+                self._pending_usage.append(record)
+            if reservation_id is not None:
+                self._reservations.pop(reservation_id, None)
+        if record is not None:
+            self._schedule_async_flush()
+
+    def release_budget(self, reservation_id: str | None) -> None:
+        """Release an in-flight budget reservation without recording spend."""
+        if reservation_id is None:
+            return
+        with self._lock:
+            self._reservations.pop(reservation_id, None)
 
     def list_usage(self, tenant_id: str | None = None, limit: int = 100) -> list[UsageRecord]:
         with self._lock:
+            self.flush_pending_writes()
             if tenant_id is not None:
                 rows = self._conn.execute(
                     "SELECT * FROM usage_ledger WHERE tenant_id = ? "
@@ -499,8 +760,32 @@ class GovernanceStore:
             self._conn.commit()
         return event
 
+    def enqueue_audit(
+        self,
+        trace_id: str,
+        tenant_id: str,
+        event_type: str,
+        severity: str,
+        details: dict[str, Any],
+    ) -> AuditEvent:
+        """Non-blocking audit recording: enqueue in memory and flush asynchronously off-loop."""
+        event = AuditEvent(
+            id=f"aud_{uuid.uuid4().hex[:12]}",
+            timestamp=time.time(),
+            trace_id=trace_id,
+            tenant_id=tenant_id,
+            event_type=event_type,
+            severity=severity,
+            details=details,
+        )
+        with self._lock:
+            self._pending_audits.append(event)
+        self._schedule_async_flush()
+        return event
+
     def list_audit_events(self, limit: int = 100) -> list[AuditEvent]:
         with self._lock:
+            self.flush_pending_writes()
             rows = self._conn.execute(
                 "SELECT * FROM audit_events ORDER BY timestamp DESC LIMIT ?", (limit,)
             ).fetchall()

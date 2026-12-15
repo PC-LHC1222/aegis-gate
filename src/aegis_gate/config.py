@@ -71,7 +71,13 @@ def _parse_upstream(raw: dict[str, Any]) -> UpstreamConfig:
     except ValueError as exc:
         raise ConfigError(f"Unsupported provider '{provider_str}'") from exc
 
-    models_raw = raw.get("models", ["*"])
+    discover_models = bool(raw.get("discover_models", False))
+    discover_interval = float(raw.get("discover_interval_seconds", 60.0))
+    if discover_interval <= 0:
+        raise ConfigError(f"Upstream '{raw['name']}' discover_interval_seconds must be > 0")
+
+    default_models: list[str] = [] if discover_models else ["*"]
+    models_raw = raw.get("models", default_models)
     if not isinstance(models_raw, list) or not all(isinstance(m, str) for m in models_raw):
         raise ConfigError(f"Upstream '{raw['name']}' models must be a list of strings")
 
@@ -100,6 +106,8 @@ def _parse_upstream(raw: dict[str, Any]) -> UpstreamConfig:
         max_retries=int(raw.get("max_retries", 2)),
         extra_headers={str(k): interpolate_env(str(v)) for k, v in headers_raw.items()},
         enabled=bool(raw.get("enabled", True)),
+        discover_models=discover_models,
+        discover_interval_seconds=discover_interval,
     )
 
 
@@ -227,6 +235,20 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
         str(server.get("admin_token", os.environ.get("AEGIS_ADMIN_TOKEN", "")))
     )
 
+    cors_raw = server.get("cors_origins", ["*"])
+    if not isinstance(cors_raw, list) or not all(isinstance(o, str) for o in cors_raw):
+        raise ConfigError("server.cors_origins must be a list of origin strings")
+    cors_origins = tuple(o.strip() for o in cors_raw if o.strip())
+
+    admin_cors_origins: tuple[str, ...] | None = None
+    if "admin_cors_origins" in server:
+        admin_cors_raw = server["admin_cors_origins"]
+        if not isinstance(admin_cors_raw, list) or not all(
+            isinstance(o, str) for o in admin_cors_raw
+        ):
+            raise ConfigError("server.admin_cors_origins must be a list of origin strings")
+        admin_cors_origins = tuple(o.strip() for o in admin_cors_raw if o.strip())
+
     return GatewayConfig(
         host=str(server.get("host", "127.0.0.1")),
         port=int(server.get("port", 8080)),
@@ -237,6 +259,8 @@ def parse_config_dict(data: dict[str, Any]) -> GatewayConfig:
         retry_base_delay_seconds=float(routing.get("retry_base_delay_seconds", 0.15)),
         retry_max_delay_seconds=float(routing.get("retry_max_delay_seconds", 2.0)),
         max_body_bytes=int(server.get("max_body_bytes", 10 * 1024 * 1024)),
+        cors_origins=cors_origins,
+        admin_cors_origins=admin_cors_origins,
         console_dir=str(server["console_dir"]) if "console_dir" in server else None,
         upstreams=upstreams,
         circuit_breaker=cb_cfg,
@@ -272,6 +296,8 @@ port = 8080
 db_path = "./data/aegis_gate.db"
 admin_token = "${AEGIS_ADMIN_TOKEN:-change-me-admin-token}"
 require_auth = true
+cors_origins = ["*"]
+# admin_cors_origins = ["https://console.internal"]
 
 [routing]
 strategy = "priority"          # priority | weighted | latency

@@ -8,6 +8,7 @@ import math
 import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
@@ -15,7 +16,10 @@ from typing import Any
 from aegis_gate.models import CacheConfig
 from aegis_gate.storage import GovernanceStore
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+# Matches CJK (Han, Hiragana, Katakana, Hangul) runs that lack whitespace word boundaries
+_CJK_RANGE = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+_CJK_RUN_RE = re.compile(f"[{_CJK_RANGE}]+")
+_NON_CJK_WORD_RE = re.compile(rf"[^\W_{_CJK_RANGE}]+", re.UNICODE)
 
 
 def compute_cache_key(endpoint: str, payload: dict[str, Any]) -> str:
@@ -62,17 +66,29 @@ def extract_prompt_text(payload: dict[str, Any]) -> str:
         for item in inp:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("content"), str):
-                parts.append(item["content"])
+            elif isinstance(item, dict):
+                item_content = item.get("content")
+                if isinstance(item_content, str):
+                    parts.append(item_content)
+                elif isinstance(item_content, list):
+                    for part in item_content:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            parts.append(part["text"])
     return " ".join(parts).strip().lower()
 
 
 def embed_ngram_vector(text: str) -> dict[str, float]:
-    """Compute an L2-normalized sparse word + character-trigram vector (zero dependencies)."""
+    """Compute an L2-normalized sparse Unicode word + character n-gram vector (zero dependencies).
+
+    Handles both whitespace-delimited scripts (Latin, Cyrillic, etc.) and CJK ideographic/syllabic
+    scripts (Chinese, Japanese, Korean) using character unigrams, bigrams, and trigrams.
+    """
     if not text:
         return {}
+    normalized = unicodedata.normalize("NFKC", text).lower()
     counts: dict[str, float] = {}
-    words = _WORD_RE.findall(text.lower())
+
+    words = _NON_CJK_WORD_RE.findall(normalized)
     for w in words:
         key = f"w:{w}"
         counts[key] = counts.get(key, 0.0) + 2.0
@@ -81,6 +97,20 @@ def embed_ngram_vector(text: str) -> dict[str, float]:
         for i in range(len(compact) - 2):
             ckey = f"c:{compact[i : i + 3]}"
             counts[ckey] = counts.get(ckey, 0.0) + 1.0
+
+    for run in _CJK_RUN_RE.findall(normalized):
+        for ch in run:
+            ukey = f"u:{ch}"
+            counts[ukey] = counts.get(ukey, 0.0) + 1.5
+        if len(run) >= 2:
+            for i in range(len(run) - 1):
+                bkey = f"b:{run[i : i + 2]}"
+                counts[bkey] = counts.get(bkey, 0.0) + 2.0
+        if len(run) >= 3:
+            for i in range(len(run) - 2):
+                tkey = f"t:{run[i : i + 3]}"
+                counts[tkey] = counts.get(tkey, 0.0) + 1.0
+
     norm = math.sqrt(sum(v * v for v in counts.values()))
     if norm <= 0.0:
         return {}
@@ -106,6 +136,7 @@ class ResponseCache:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._cfg = config
+        self._backing_store = store
         self._store = store if config.persist_sqlite else None
         self._clock = clock if clock is not None else time.time
         self._lock = threading.Lock()
@@ -219,6 +250,19 @@ class ResponseCache:
         if self._store is not None:
             self._store.cache_put(key, value, expires_at)
 
+    def reconfigure(self, config: CacheConfig, store: GovernanceStore | None = None) -> None:
+        """Hot-reload cache settings without dropping active in-memory entries unnecessarily."""
+        with self._lock:
+            self._cfg = config
+            if store is not None:
+                self._backing_store = store
+            self._store = self._backing_store if config.persist_sqlite else None
+            if not config.semantic_enabled:
+                self._semantic_index.clear()
+            while len(self._entries) > config.max_entries:
+                evicted_key, _ = self._entries.popitem(last=False)
+                self._semantic_index.pop(evicted_key, None)
+
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
@@ -230,7 +274,9 @@ class ResponseCache:
             total = total_hits + self.misses
             return {
                 "enabled": self._cfg.enabled,
+                "ttl_seconds": self._cfg.ttl_seconds,
                 "semantic_enabled": self._cfg.semantic_enabled,
+                "semantic_threshold": self._cfg.semantic_threshold,
                 "size": len(self._entries),
                 "max_entries": self._cfg.max_entries,
                 "hits": self.hits,

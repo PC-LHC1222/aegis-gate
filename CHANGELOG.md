@@ -2,6 +2,25 @@
 
 All notable changes to **aegis-gate** are documented in this file.
 
+## [1.1.0] - 2026-12-15
+
+### Added
+
+- **Responses API SSE Streaming (#6)**: `POST /v1/responses` now supports `"stream": true` across OpenAI, Anthropic, and Gemini upstreams, emitting compliant `response.created`, `response.output_item.added`, `response.output_text.delta`, `response.output_text.done`, and `response.completed` SSE events.
+- **Function Calling & Multimodal Translation (#8)**: OpenAI ↔ Anthropic and OpenAI ↔ Gemini translators now preserve `tools`, `tool_choice`, `tool_calls` (`tool_use` / `functionCall`), `role="tool"` (`tool_result` / `functionResponse`), and multimodal `image_url` (base64 data URIs & HTTPS URLs) across both JSON and SSE streams.
+- **HTTP/HTTPS Proxy & Transparent Decompression (#7)**: `open_http_stream` honors `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` via RFC 9110 `HTTP CONNECT` tunneling with Basic auth, reuses a shared `SSLContext`, and transparently decompresses `gzip` and `deflate` upstream responses.
+- **Configurable CORS Allowlists (#11)**: added `[server].cors_origins` and optional `[server].admin_cors_origins` to control `Access-Control-Allow-Origin` and `Vary: Origin` per route surface instead of hardcoding `*`.
+- **Ollama / vLLM Model Auto-Discovery (#2)**: added `discover_models = true` and `discover_interval_seconds` on `[[upstreams]]` to periodically discover models from `/v1/models` or Ollama `/api/tags` and merge them into `GET /v1/models` and routing candidate selection.
+
+### Fixed
+
+- **Guardrails on `/v1/responses` (#1)**: `GuardrailEngine.evaluate_payload` now inspects `instructions` and structured object items inside `input`.
+- **CJK / Unicode Semantic Cache (#3)**: replaced ASCII-only tokenization in `embed_ngram_vector()` with Unicode NFKC + CJK character unigram/bigram/trigram vectorization so Chinese, Japanese, Korean, and mixed-script prompts trigger `SEMANTIC_HIT`.
+- **Inbound Chunked Requests (#4)**: `AegisGateway._read_request` now decodes `Transfer-Encoding: chunked` payloads while strictly enforcing `max_body_bytes` (returning HTTP 413 on overflow and HTTP 400 on malformed framing).
+- **Cache Hot-Reload (#5)**: `POST /admin/config/reload` now calls `self.cache.reconfigure(new_cfg.cache)` so changes to `enabled`, `ttl_seconds`, `max_entries`, `semantic_enabled`, `semantic_threshold`, and `persist_sqlite` take effect immediately.
+- **Concurrent USD Budget Overshoot (#10)**: implemented a two-phase atomic reserve → settle/release USD budget ledger in `GovernanceStore` to prevent TOCTOU budget overshoot under concurrent bursts.
+- **Non-Blocking SQLite WAL Writes (#9)**: offloaded SQLite key auth, budget reservation, and coalesced batched writes (`usage_ledger`, `audit_events`, and 60s-debounced `last_used_at`) off the asyncio event loop with graceful drain on `AegisGateway.stop()`.
+
 ## [1.0.1] - 2026-12-15
 
 ### Fixed

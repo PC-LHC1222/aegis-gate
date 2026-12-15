@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import time
@@ -15,6 +16,7 @@ from aegis_gate.http_client import (
     StreamingUpstreamResponse,
     UpstreamConnectionError,
     UpstreamResponse,
+    http_request,
     open_http_stream,
 )
 from aegis_gate.metrics import MetricsRegistry
@@ -88,6 +90,9 @@ class UpstreamRouter:
             u.name: UpstreamCircuitBreaker(u.name, config.circuit_breaker) for u in config.upstreams
         }
         self._shadow_tasks: set[asyncio.Task[None]] = set()
+        self._discovered_models: dict[str, tuple[str, ...]] = {}
+        self._last_discovered_at: dict[str, float] = {}
+        self._discovery_task: asyncio.Task[None] | None = None
 
     def reconfigure(self, config: GatewayConfig) -> None:
         """Hot-reload routing strategy, upstreams, shadow rules, and circuit breakers."""
@@ -101,6 +106,127 @@ class UpstreamRouter:
                 new_breakers[u.name] = UpstreamCircuitBreaker(u.name, config.circuit_breaker)
         self._upstreams = new_upstreams
         self._breakers = new_breakers
+        self._discovered_models = {
+            k: v for k, v in self._discovered_models.items() if k in new_upstreams
+        }
+        self._last_discovered_at = {
+            k: v for k, v in self._last_discovered_at.items() if k in new_upstreams
+        }
+
+    async def discover_upstream_models(self, upstream: UpstreamConfig) -> tuple[str, ...]:
+        """Query an upstream's `/v1/models` or Ollama `/api/tags` endpoint for available models."""
+        headers: dict[str, str] = dict(upstream.extra_headers)
+        if upstream.api_key:
+            headers["Authorization"] = f"Bearer {upstream.api_key}"
+
+        base = upstream.base_url.rstrip("/")
+        openai_models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        ollama_root = base[:-3] if base.endswith("/v1") else base
+        ollama_tags_url = f"{ollama_root}/api/tags"
+        probe_timeout = min(upstream.timeout_seconds, 5.0)
+
+        discovered: list[str] = []
+        # 1. Try OpenAI-compatible GET /v1/models (works for vLLM, Ollama >=0.1.32, LiteLLM, etc.)
+        try:
+            resp = await http_request(
+                "GET", openai_models_url, headers=headers, timeout=probe_timeout
+            )
+            if resp.status_code == 200:
+                parsed = json.loads(resp.body.decode("utf-8"))
+                data = parsed.get("data", []) if isinstance(parsed, dict) else []
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            mid = item["id"].strip()
+                            if mid:
+                                discovered.append(mid)
+        except Exception:
+            pass
+
+        # 2. Fallback to native Ollama GET /api/tags
+        if not discovered:
+            try:
+                resp = await http_request(
+                    "GET", ollama_tags_url, headers=headers, timeout=probe_timeout
+                )
+                if resp.status_code == 200:
+                    parsed = json.loads(resp.body.decode("utf-8"))
+                    models = parsed.get("models", []) if isinstance(parsed, dict) else []
+                    if isinstance(models, list):
+                        for item in models:
+                            if isinstance(item, dict):
+                                raw_name = item.get("name") or item.get("model")
+                                if isinstance(raw_name, str) and raw_name.strip():
+                                    discovered.append(raw_name.strip())
+            except Exception:
+                pass
+
+        self._last_discovered_at[upstream.name] = time.monotonic()
+        if discovered:
+            unique = tuple(sorted(set(discovered)))
+            self._discovered_models[upstream.name] = unique
+            return unique
+        return self._discovered_models.get(upstream.name, ())
+
+    async def refresh_discovered_models(self) -> dict[str, list[str]]:
+        """Refresh discovered models for all enabled upstreams with `discover_models=True`."""
+        targets = [u for u in self._cfg.upstreams if u.enabled and u.discover_models]
+        if not targets:
+            return {}
+        results = await asyncio.gather(
+            *(self.discover_upstream_models(u) for u in targets),
+            return_exceptions=True,
+        )
+        summary: dict[str, list[str]] = {}
+        for u, res in zip(targets, results, strict=True):
+            if isinstance(res, tuple):
+                summary[u.name] = list(res)
+            else:
+                summary[u.name] = list(self._discovered_models.get(u.name, ()))
+        return summary
+
+    def start_model_discovery(self) -> None:
+        """Start the background periodic model discovery loop if not already running."""
+        if self._discovery_task is not None and not self._discovery_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._discovery_task = loop.create_task(self._discovery_loop())
+
+    async def stop_model_discovery(self) -> None:
+        """Stop the background model discovery loop cleanly."""
+        if self._discovery_task is None:
+            return
+        self._discovery_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._discovery_task
+        self._discovery_task = None
+
+    async def _discovery_loop(self) -> None:
+        while True:
+            targets = [u for u in self._cfg.upstreams if u.enabled and u.discover_models]
+            if not targets:
+                await asyncio.sleep(5.0)
+                continue
+            now = time.monotonic()
+            due: list[UpstreamConfig] = []
+            next_sleep = 60.0
+            for u in targets:
+                last = self._last_discovered_at.get(u.name)
+                if last is None or (now - last) >= u.discover_interval_seconds:
+                    due.append(u)
+                    next_sleep = min(next_sleep, u.discover_interval_seconds)
+                else:
+                    remaining = max(0.05, u.discover_interval_seconds - (now - last))
+                    next_sleep = min(next_sleep, remaining)
+            if due:
+                await asyncio.gather(
+                    *(self.discover_upstream_models(u) for u in due),
+                    return_exceptions=True,
+                )
+            await asyncio.sleep(max(0.05, next_sleep))
 
     def _record_breaker_failure(self, breaker: UpstreamCircuitBreaker, latency_ms: float) -> None:
         was_open = breaker.snapshot().state == CircuitState.OPEN
@@ -180,6 +306,8 @@ class UpstreamRouter:
                     "provider": u.provider.value,
                     "base_url": u.base_url,
                     "models": list(u.models),
+                    "discover_models": u.discover_models,
+                    "discovered_models": list(self._discovered_models.get(u.name, ())),
                     "priority": u.priority,
                     "weight": u.weight,
                     "enabled": u.enabled,
@@ -196,6 +324,8 @@ class UpstreamRouter:
             for m in u.models:
                 if m != "*":
                     models.add(m)
+            for dm in self._discovered_models.get(u.name, ()):
+                models.add(dm)
             for alias in u.model_map:
                 models.add(alias)
         return sorted(models)
@@ -238,7 +368,12 @@ class UpstreamRouter:
 
     def select_candidates(self, model: str) -> list[UpstreamConfig]:
         """Return ordered candidate upstreams for `model` according to routing strategy."""
-        eligible = [u for u in self._cfg.upstreams if u.enabled and u.supports_model(model)]
+        eligible = [
+            u
+            for u in self._cfg.upstreams
+            if u.enabled
+            and (u.supports_model(model) or model in self._discovered_models.get(u.name, ()))
+        ]
         if not eligible:
             return []
 
@@ -306,7 +441,10 @@ class UpstreamRouter:
             gemini_payload = openai_to_gemini_request(payload)
             body_bytes = json.dumps(gemini_payload).encode("utf-8")
         else:
-            url = f"{upstream.base_url}{endpoint}"
+            if upstream.base_url.endswith("/v1") and endpoint.startswith("/v1/"):
+                url = f"{upstream.base_url}{endpoint[3:]}"
+            else:
+                url = f"{upstream.base_url}{endpoint}"
             if upstream.api_key:
                 headers["Authorization"] = f"Bearer {upstream.api_key}"
             fwd = dict(payload)
